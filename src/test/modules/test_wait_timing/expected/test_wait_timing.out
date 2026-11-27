@@ -1,4 +1,20 @@
 CREATE EXTENSION test_wait_timing;
+-- Every real wait site is timed, so a backend that is enabled records its own
+-- waits too (for instance waiting for the next client command).  Each
+-- scenario below therefore runs inside one function call, where no client
+-- wait can intervene, and starts from a freshly enabled buffer.
+CREATE FUNCTION dump_buffer() RETURNS text LANGUAGE sql AS
+$$ SELECT format('allocated=%s buffered=%s draining=%s drain_pending=%s in_flight=%s',
+                 allocated, buffered, draining, drain_pending, in_flight)
+   FROM wt_buffer() $$;
+CREATE FUNCTION dump_seen() RETURNS text LANGUAGE sql AS
+$$ SELECT format('callbacks=%s records=%s dropped_count=%s dropped_ns_positive=%s',
+                 callbacks, records, dropped_count, dropped_ns_positive)
+   FROM wt_seen() $$;
+CREATE FUNCTION dump_records() RETURNS text LANGUAGE sql AS
+$$ SELECT coalesce(string_agg(format('%s/%s/%s/%s', wait_event_info, context,
+                                     duration_ok, end_ns_ordered), ' '), '(none)')
+   FROM wt_seen_records() $$;
 -- A huge time trigger keeps the drains below under the test's control.
 SELECT wt_set_interval_ns(1000000000000000);
  wt_set_interval_ns 
@@ -7,385 +23,179 @@ SELECT wt_set_interval_ns(1000000000000000);
 (1 row)
 
 -- Disabled by default: no buffer, and timed waits leave no trace.
-SELECT * FROM wt_buffer();
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- f         |        0 | f        | f             | f
-(1 row)
-
-SELECT wt_record(1, 0, 100);
- wt_record 
------------
- 
-(1 row)
-
-SELECT * FROM wt_seen();
- callbacks | records | dropped_count | dropped_ns_positive 
------------+---------+---------------+---------------------
-         0 |       0 |             0 | f
-(1 row)
+CREATE FUNCTION scen_disabled() RETURNS SETOF text LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN NEXT dump_buffer();
+  PERFORM wt_record(1, 0, 100);
+  RETURN NEXT dump_seen();
+END $$;
+SELECT * FROM scen_disabled();
+                         scen_disabled                         
+---------------------------------------------------------------
+ allocated=f buffered=0 draining=f drain_pending=f in_flight=f
+ callbacks=0 records=0 dropped_count=0 dropped_ns_positive=f
+(2 rows)
 
 -- Enable, record N completed waits, drain: exactly N records arrive, each
--- with the context in force when its wait started.
-SELECT wt_enable(64);
- wt_enable 
------------
- 
-(1 row)
+-- with the context in force when its wait started.  A context changed after
+-- the wait began must not affect its record.
+CREATE FUNCTION scen_basic() RETURNS SETOF text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM wt_enable(64);
+  RETURN NEXT dump_buffer();
+  PERFORM wt_reset_seen();
+  PERFORM wt_record(16777217, 111, 1000);	-- 0x01000001
+  PERFORM wt_record(16777218, 222, 1000);
+  PERFORM wt_record(16777219, 333, 1000);
+  PERFORM wt_begin(16777220, 444);
+  RETURN NEXT 'one in flight, three buffered: ' || dump_buffer();
+  PERFORM wt_set_context(555);
+  PERFORM wt_end();
+  RETURN NEXT 'four buffered, nothing in flight: ' || dump_buffer();
+  PERFORM wt_drain();
+  RETURN NEXT dump_seen();
+  RETURN NEXT dump_records();
+  RETURN NEXT dump_buffer();
 
-SELECT * FROM wt_buffer();
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- t         |        0 | f        | f             | f
-(1 row)
+  -- Draining an empty buffer calls no consumer.
+  PERFORM wt_reset_seen();
+  PERFORM wt_drain();
+  RETURN NEXT dump_seen();
 
-SELECT wt_reset_seen();
- wt_reset_seen 
----------------
- 
-(1 row)
-
-SELECT wt_record(16777217, 111, 1000);	-- 0x01000001
- wt_record 
------------
- 
-(1 row)
-
-SELECT wt_record(16777218, 222, 1000);
- wt_record 
------------
- 
-(1 row)
-
-SELECT wt_record(16777219, 333, 1000);
- wt_record 
------------
- 
-(1 row)
-
--- context changed after the wait began must not affect its record
-SELECT wt_begin(16777220, 444);
- wt_begin 
-----------
- 
-(1 row)
-
-SELECT * FROM wt_buffer();				-- one wait in flight, three buffered
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- t         |        3 | f        | f             | t
-(1 row)
-
-SELECT wt_set_context(555);
- wt_set_context 
-----------------
- 
-(1 row)
-
-SELECT wt_end();
- wt_end 
---------
- 
-(1 row)
-
-SELECT * FROM wt_buffer();				-- four buffered, nothing in flight
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- t         |        4 | f        | f             | f
-(1 row)
-
-SELECT wt_drain();
- wt_drain 
-----------
- 
-(1 row)
-
-SELECT * FROM wt_seen();
- callbacks | records | dropped_count | dropped_ns_positive 
------------+---------+---------------+---------------------
-         1 |       4 |             0 | f
-(1 row)
-
-SELECT * FROM wt_seen_records();
- wait_event_info | context | duration_ok | end_ns_ordered 
------------------+---------+-------------+----------------
-        16777217 |     111 | t           | t
-        16777218 |     222 | t           | t
-        16777219 |     333 | t           | t
-        16777220 |     444 | t           | t
-(4 rows)
-
-SELECT * FROM wt_buffer();
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- t         |        0 | f        | f             | f
-(1 row)
-
--- Draining an empty buffer calls no consumer.
-SELECT wt_reset_seen();
- wt_reset_seen 
----------------
- 
-(1 row)
-
-SELECT wt_drain();
- wt_drain 
-----------
- 
-(1 row)
-
-SELECT callbacks FROM wt_seen();
- callbacks 
------------
-         0
-(1 row)
-
--- An aborted wait leaves no record, and its in-flight state is forgotten.
-SELECT wt_begin(16777221, 666);
- wt_begin 
-----------
- 
-(1 row)
-
-SELECT wt_end_abort();
- wt_end_abort 
---------------
- 
-(1 row)
-
-SELECT * FROM wt_buffer();
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- t         |        0 | f        | f             | f
-(1 row)
-
-SELECT wt_end();						-- no matching start: ignored
- wt_end 
---------
- 
-(1 row)
-
-SELECT wt_drain();
- wt_drain 
-----------
- 
-(1 row)
-
-SELECT * FROM wt_seen();
- callbacks | records | dropped_count | dropped_ns_positive 
------------+---------+---------------+---------------------
-         0 |       0 |             0 | f
-(1 row)
+  -- An aborted wait leaves no record, and its in-flight state is forgotten.
+  PERFORM wt_begin(16777221, 666);
+  PERFORM wt_end_abort();
+  RETURN NEXT dump_buffer();
+  PERFORM wt_end();						-- no matching start: ignored
+  PERFORM wt_drain();
+  RETURN NEXT dump_seen();
+  PERFORM wt_disable();
+END $$;
+SELECT * FROM scen_basic();
+                                           scen_basic                                            
+-------------------------------------------------------------------------------------------------
+ allocated=t buffered=0 draining=f drain_pending=f in_flight=f
+ one in flight, three buffered: allocated=t buffered=3 draining=f drain_pending=f in_flight=t
+ four buffered, nothing in flight: allocated=t buffered=4 draining=f drain_pending=f in_flight=f
+ callbacks=1 records=4 dropped_count=0 dropped_ns_positive=f
+ 16777217/111/t/t 16777218/222/t/t 16777219/333/t/t 16777220/444/t/t
+ allocated=t buffered=0 draining=f drain_pending=f in_flight=f
+ callbacks=0 records=0 dropped_count=0 dropped_ns_positive=f
+ allocated=t buffered=0 draining=f drain_pending=f in_flight=f
+ callbacks=0 records=0 dropped_count=0 dropped_ns_positive=f
+(9 rows)
 
 -- Overflow: records beyond capacity are counted, and their time is kept.
-SELECT wt_disable();
- wt_disable 
-------------
- 
-(1 row)
-
-SELECT wt_enable(16);
- wt_enable 
------------
- 
-(1 row)
-
-SELECT wt_reset_seen();
- wt_reset_seen 
----------------
- 
-(1 row)
-
-SELECT wt_record_n(16777222, 7, 20, 100) AS drain_requested;
- drain_requested 
------------------
- t
-(1 row)
-
-SELECT wt_drain();
- wt_drain 
-----------
- 
-(1 row)
-
-SELECT * FROM wt_seen();
- callbacks | records | dropped_count | dropped_ns_positive 
------------+---------+---------------+---------------------
-         1 |      16 |             4 | t
-(1 row)
-
-SELECT * FROM wt_buffer();
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- t         |        0 | f        | f             | f
-(1 row)
+CREATE FUNCTION scen_overflow() RETURNS SETOF text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM wt_enable(16);
+  PERFORM wt_reset_seen();
+  RETURN NEXT 'drain_requested=' || wt_record_n(16777222, 7, 20, 100);
+  PERFORM wt_drain();
+  RETURN NEXT dump_seen();
+  RETURN NEXT dump_buffer();
+  PERFORM wt_disable();
+END $$;
+SELECT * FROM scen_overflow();
+                         scen_overflow                         
+---------------------------------------------------------------
+ drain_requested=true
+ callbacks=1 records=16 dropped_count=4 dropped_ns_positive=t
+ allocated=t buffered=0 draining=f drain_pending=f in_flight=f
+(3 rows)
 
 -- High-water mark: the drain is requested and served at a safe point.
-SELECT wt_reset_seen();
- wt_reset_seen 
----------------
- 
-(1 row)
-
-SELECT wt_record_n(16777223, 8, 11, 100) AS below_high_water;
- below_high_water 
-------------------
- f
-(1 row)
-
-SELECT wt_record_n(16777223, 8, 2, 100) AS above_high_water;
- above_high_water 
-------------------
- t
-(1 row)
-
-SELECT wt_check_interrupts();
- wt_check_interrupts 
----------------------
- 
-(1 row)
-
-SELECT * FROM wt_seen();
- callbacks | records | dropped_count | dropped_ns_positive 
------------+---------+---------------+---------------------
-         1 |      13 |             0 | f
-(1 row)
-
-SELECT * FROM wt_buffer();
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- t         |        0 | f        | f             | f
-(1 row)
+CREATE FUNCTION scen_high_water() RETURNS SETOF text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM wt_enable(16);
+  PERFORM wt_reset_seen();
+  RETURN NEXT 'below_high_water=' || wt_record_n(16777223, 8, 11, 100);
+  RETURN NEXT 'above_high_water=' || wt_record_n(16777223, 8, 2, 100);
+  PERFORM wt_check_interrupts();
+  RETURN NEXT dump_seen();
+  RETURN NEXT dump_buffer();
+  PERFORM wt_disable();
+END $$;
+SELECT * FROM scen_high_water();
+                        scen_high_water                        
+---------------------------------------------------------------
+ below_high_water=false
+ above_high_water=true
+ callbacks=1 records=13 dropped_count=0 dropped_ns_positive=f
+ allocated=t buffered=0 draining=f drain_pending=f in_flight=f
+(4 rows)
 
 -- Time trigger: with a zero interval a single wait requests a drain.
-SELECT wt_reset_seen();
- wt_reset_seen 
----------------
- 
-(1 row)
-
-SELECT wt_set_interval_ns(0);
- wt_set_interval_ns 
---------------------
- 
-(1 row)
-
-SELECT wt_record_n(16777224, 9, 1, 100) AS drain_requested;
- drain_requested 
------------------
- t
-(1 row)
-
-SELECT wt_check_interrupts();
- wt_check_interrupts 
----------------------
- 
-(1 row)
-
-SELECT callbacks, records FROM wt_seen();
- callbacks | records 
------------+---------
-         1 |       1
-(1 row)
-
-SELECT wt_set_interval_ns(1000000000000000);
- wt_set_interval_ns 
---------------------
- 
-(1 row)
+CREATE FUNCTION scen_time_trigger() RETURNS SETOF text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM wt_enable(16);
+  PERFORM wt_reset_seen();
+  PERFORM wt_set_interval_ns(0);
+  RETURN NEXT 'drain_requested=' || wt_record_n(16777224, 9, 1, 100);
+  PERFORM wt_check_interrupts();
+  RETURN NEXT dump_seen();
+  PERFORM wt_set_interval_ns(1000000000000000);
+  PERFORM wt_disable();
+END $$;
+SELECT * FROM scen_time_trigger();
+                      scen_time_trigger                      
+-------------------------------------------------------------
+ drain_requested=true
+ callbacks=1 records=1 dropped_count=0 dropped_ns_positive=f
+(2 rows)
 
 -- A consumer that raises ERROR must not wedge the buffer.
-SELECT wt_reset_seen();
- wt_reset_seen 
----------------
- 
-(1 row)
-
-SELECT wt_set_throw(true);
- wt_set_throw 
---------------
- 
-(1 row)
-
-SELECT wt_record_n(16777225, 10, 3, 100) AS drain_requested;
- drain_requested 
------------------
- f
-(1 row)
-
-SELECT wt_drain();
-ERROR:  test consumer error
-SELECT * FROM wt_buffer();				-- not draining, emptied
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- t         |        0 | f        | f             | f
-(1 row)
-
-SELECT * FROM wt_seen();				-- the consumer did see the batch
- callbacks | records | dropped_count | dropped_ns_positive 
------------+---------+---------------+---------------------
-         1 |       3 |             0 | f
-(1 row)
-
-SELECT wt_set_throw(false);
- wt_set_throw 
---------------
- 
-(1 row)
-
-SELECT wt_record_n(16777226, 11, 2, 100) AS drain_requested;
- drain_requested 
------------------
- f
-(1 row)
-
-SELECT * FROM wt_buffer();				-- recording works again
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- t         |        2 | f        | f             | f
-(1 row)
-
-SELECT wt_drain();
- wt_drain 
-----------
- 
-(1 row)
-
-SELECT records FROM wt_seen();
- records 
----------
-       5
-(1 row)
+CREATE FUNCTION scen_consumer_error() RETURNS SETOF text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM wt_enable(16);
+  PERFORM wt_reset_seen();
+  PERFORM wt_set_throw(true);
+  RETURN NEXT 'drain_requested=' || wt_record_n(16777225, 10, 3, 100);
+  BEGIN
+    PERFORM wt_drain();
+  EXCEPTION WHEN OTHERS THEN
+    RETURN NEXT 'error: ' || SQLERRM;
+  END;
+  RETURN NEXT 'not draining, emptied: ' || dump_buffer();
+  RETURN NEXT 'consumer saw the batch: ' || dump_seen();
+  PERFORM wt_set_throw(false);
+  RETURN NEXT 'drain_requested=' || wt_record_n(16777226, 11, 2, 100);
+  RETURN NEXT 'recording works again: ' || dump_buffer();
+  PERFORM wt_drain();
+  RETURN NEXT dump_seen();
+  PERFORM wt_disable();
+END $$;
+SELECT * FROM scen_consumer_error();
+                                 scen_consumer_error                                  
+--------------------------------------------------------------------------------------
+ drain_requested=false
+ error: test consumer error
+ not draining, emptied: allocated=t buffered=0 draining=f drain_pending=f in_flight=f
+ consumer saw the batch: callbacks=1 records=3 dropped_count=0 dropped_ns_positive=f
+ drain_requested=false
+ recording works again: allocated=t buffered=2 draining=f drain_pending=f in_flight=f
+ callbacks=2 records=5 dropped_count=0 dropped_ns_positive=f
+(7 rows)
 
 -- Disabling delivers what is left, then drops the buffer.
-SELECT wt_reset_seen();
- wt_reset_seen 
----------------
- 
-(1 row)
+CREATE FUNCTION scen_disable() RETURNS SETOF text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM wt_enable(16);
+  PERFORM wt_reset_seen();
+  RETURN NEXT 'drain_requested=' || wt_record_n(16777227, 12, 2, 100);
+  PERFORM wt_disable();
+  RETURN NEXT dump_seen();
+  RETURN NEXT dump_buffer();
+END $$;
+SELECT * FROM scen_disable();
+                         scen_disable                          
+---------------------------------------------------------------
+ drain_requested=false
+ callbacks=1 records=2 dropped_count=0 dropped_ns_positive=f
+ allocated=f buffered=0 draining=f drain_pending=f in_flight=f
+(3 rows)
 
-SELECT wt_record_n(16777227, 12, 2, 100) AS drain_requested;
- drain_requested 
------------------
- f
-(1 row)
-
-SELECT wt_disable();
- wt_disable 
-------------
- 
-(1 row)
-
-SELECT * FROM wt_seen();
- callbacks | records | dropped_count | dropped_ns_positive 
------------+---------+---------------+---------------------
-         1 |       2 |             0 | f
-(1 row)
-
-SELECT * FROM wt_buffer();
- allocated | buffered | draining | drain_pending | in_flight 
------------+----------+----------+---------------+-----------
- f         |        0 | f        | f             | f
-(1 row)
-
+DROP FUNCTION scen_disabled(), scen_basic(), scen_overflow(),
+  scen_high_water(), scen_time_trigger(), scen_consumer_error(),
+  scen_disable(), dump_buffer(), dump_seen(), dump_records();
 DROP EXTENSION test_wait_timing;
