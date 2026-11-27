@@ -684,6 +684,18 @@ ProcessCheckpointerInterrupts(void)
 	/* Perform logging of memory contexts of this process */
 	if (LogMemoryContextPending)
 		ProcessLogMemoryContextInterrupt();
+
+	/*
+	 * Deliver buffered wait event records, if a drain was requested.  Done
+	 * last, so that a consumer error cannot cause other pending interrupts
+	 * to be missed.
+	 */
+	if (WaitEventDrainPending && InterruptHoldoffCount == 0 &&
+		CritSectionCount == 0)
+	{
+		WaitEventDrainPending = false;
+		pgstat_drain_wait_events();
+	}
 }
 
 /*
