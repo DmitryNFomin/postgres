@@ -967,6 +967,14 @@ ProcessWalSummarizerInterrupts(void)
 	/* Perform logging of memory contexts of this process */
 	if (LogMemoryContextPending)
 		ProcessLogMemoryContextInterrupt();
+
+	/*
+	 * Deliver buffered wait event records, if a drain was requested.  The WAL
+	 * summarizer's loops have no CHECK_FOR_INTERRUPTS(), so this handler is its
+	 * only per-iteration safe point; without this the buffer would only be
+	 * drained at process exit.
+	 */
+	pgstat_drain_wait_events_if_pending();
 }
 
 /*

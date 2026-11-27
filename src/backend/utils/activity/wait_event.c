@@ -455,23 +455,24 @@ pgstat_wait_timing_end_slow(void)
 	 * it has been a while.  Reuses the timestamp taken above, so the time
 	 * trigger costs no extra clock read.
 	 *
-	 * InterruptPending is raised even if WaitEventDrainPending is already
-	 * set: ProcessInterrupts() clears InterruptPending before it runs the
-	 * other handlers, and one of them may throw an error before the drain
-	 * is reached.  Re-raising it here keeps the request from being lost.
+	 * Do nothing if a drain is already pending: the interrupt has been raised
+	 * and the latch set already, so there is nothing to add.  Re-arming on
+	 * every wait-end would set the latch again and again and defeat the
+	 * WaitLatch() sleep of an auxiliary process that is otherwise idle.
 	 */
-	if (buf->count >= buf->high_water ||
-		(end_ns - buf->last_drain_ns) >= buf->drain_interval_ns)
+	if (!WaitEventDrainPending &&
+		(buf->count >= buf->high_water ||
+		 (end_ns - buf->last_drain_ns) >= buf->drain_interval_ns))
 	{
 		WaitEventDrainPending = true;
 		InterruptPending = true;
 
 		/*
 		 * Setting InterruptPending alone does not wake a process that is
-		 * blocked in WaitLatch(), and the auxiliary processes run their drain
-		 * hub only after waking.  Set our latch so that a quiet process
-		 * reaches it promptly.  This cannot loop: the drain empties the
-		 * buffer and restarts the interval, so the trigger stops firing.
+		 * blocked in WaitLatch(); its interrupt handler runs only after it
+		 * wakes.  Set our latch so that a quiet process reaches the drain
+		 * promptly.  This cannot loop: the drain empties the buffer and
+		 * restarts the interval, so the trigger stops firing.
 		 */
 		if (MyLatch)
 			SetLatch(MyLatch);
@@ -682,6 +683,8 @@ pgstat_drain_wait_events(void)
 		return;
 
 	Assert(CritSectionCount == 0);
+	/* Interrupts are held off during proc_exit(), where the final drain runs */
+	Assert(InterruptHoldoffCount == 0 || proc_exit_inprogress);
 
 	WaitEventDrainPending = false;
 
@@ -723,6 +726,32 @@ pgstat_drain_wait_events(void)
 		wait_event_sync_buffer();
 	}
 	PG_END_TRY();
+}
+
+/*
+ * Drain the buffered wait records if a drain was requested and we are at a
+ * safe point to do so.
+ *
+ * This is the body shared by every per-iteration interrupt handler that can
+ * reach a safe point: the backend's ProcessInterrupts(), the auxiliary-process
+ * handlers, and the background-process main-loop handler.  Keeping it out of
+ * line lets those handlers invoke the drain without wait_event.h having to
+ * expose InterruptHoldoffCount and CritSectionCount (that is, without pulling
+ * miscadmin.h into every wait site that includes wait_event.h).
+ *
+ * The guard matches pgstat_drain_wait_events()'s own safe-point assertions: a
+ * drain runs consumer callbacks, which may allocate and raise errors, so it
+ * must not happen inside a critical section or while interrupts are held off.
+ */
+void
+pgstat_drain_wait_events_if_pending(void)
+{
+	if (WaitEventDrainPending && InterruptHoldoffCount == 0 &&
+		CritSectionCount == 0)
+	{
+		WaitEventDrainPending = false;
+		pgstat_drain_wait_events();
+	}
 }
 
 /*

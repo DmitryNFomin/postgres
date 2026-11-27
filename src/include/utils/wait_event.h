@@ -148,6 +148,7 @@ extern void pgstat_unregister_wait_event_consumer(wait_event_drain_callback cb, 
 extern void pgstat_set_wait_event_timing_enabled(bool enabled, int capacity);
 extern void pgstat_set_wait_event_drain_interval(int64 interval_ns);
 extern void pgstat_drain_wait_events(void);
+extern void pgstat_drain_wait_events_if_pending(void);
 extern void pgstat_set_wait_event_context(uint32 ctx);
 extern void pgstat_report_wait_end_abort(void);
 extern void pgstat_wait_event_timing_child_init(void);

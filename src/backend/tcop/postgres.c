@@ -3718,12 +3718,7 @@ ProcessInterrupts(void)
 	 * last, so that a consumer error cannot cause other pending interrupts
 	 * to be missed.
 	 */
-	if (WaitEventDrainPending && InterruptHoldoffCount == 0 &&
-		CritSectionCount == 0)
-	{
-		WaitEventDrainPending = false;
-		pgstat_drain_wait_events();
-	}
+	pgstat_drain_wait_events_if_pending();
 }
 
 /*

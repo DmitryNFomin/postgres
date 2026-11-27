@@ -902,6 +902,14 @@ ProcessPgArchInterrupts(void)
 			proc_exit(0);
 		}
 	}
+
+	/*
+	 * Deliver buffered wait event records, if a drain was requested.  The
+	 * archiver has no CHECK_FOR_INTERRUPTS() in its loops, so this handler is
+	 * its only per-iteration safe point; without this the buffer would only be
+	 * drained at process exit.
+	 */
+	pgstat_drain_wait_events_if_pending();
 }
 
 /*

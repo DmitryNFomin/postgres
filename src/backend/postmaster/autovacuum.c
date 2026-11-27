@@ -817,6 +817,14 @@ ProcessAutoVacLauncherInterrupts(void)
 
 	/* Process sinval catchup interrupts that happened while sleeping */
 	ProcessCatchupInterrupt();
+
+	/*
+	 * Deliver buffered wait event records, if a drain was requested.  The
+	 * launcher's main loop has no CHECK_FOR_INTERRUPTS(), so this handler is
+	 * its only per-iteration safe point; without this the buffer would only be
+	 * drained at process exit.
+	 */
+	pgstat_drain_wait_events_if_pending();
 }
 
 /*
