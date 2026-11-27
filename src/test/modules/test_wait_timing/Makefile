@@ -9,6 +9,7 @@ PGFILEDESC = "test_wait_timing - tests for the local wait event buffer"
 EXTENSION = test_wait_timing
 DATA = test_wait_timing--1.0.sql
 
+TAP_TESTS = 1
 REGRESS = test_wait_timing
 
 ifdef USE_PGXS

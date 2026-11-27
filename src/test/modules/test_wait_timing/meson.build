@@ -30,4 +30,9 @@ tests += {
       'test_wait_timing',
     ],
   },
+  'tap': {
+    'tests': [
+      't/001_exit_drain.pl',
+    ],
+  },
 }
