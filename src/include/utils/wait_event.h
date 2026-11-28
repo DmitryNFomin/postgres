@@ -205,6 +205,10 @@ pgstat_report_wait_start(uint32 wait_event_info)
 	 * four-bytes, updates are atomic.
 	 */
 	*(volatile uint32 *) my_wait_event_info = wait_event_info;
+
+	/* if timing is enabled here, record the start; see the slow fns above */
+	if (unlikely(wait_event_report_state.buf != NULL))
+		pgstat_wait_timing_begin_slow(wait_event_info);
 }
 
 /* ----------
@@ -218,6 +222,14 @@ pgstat_report_wait_end(void)
 {
 	/* see pgstat_report_wait_start() */
 	*(volatile uint32 *) my_wait_event_info = 0;
+
+	/*
+	 * Clear the reported event first (above), then record the finished wait.
+	 * Storing first keeps *my_wait_event_info zero while the cold function
+	 * runs and lets the compiler emit the call as a tail jump.
+	 */
+	if (unlikely(wait_event_report_state.buf != NULL))
+		pgstat_wait_timing_end_slow();
 }
 
 
