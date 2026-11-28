@@ -196,7 +196,7 @@ BackgroundWriterMain(const void *startup_data, size_t startup_data_len)
 		pg_usleep(1000000L);
 
 		/* Report wait end here, when there is no further possibility of wait */
-		pgstat_report_wait_end();
+		pgstat_report_wait_end_abort();
 	}
 
 	/* We can now handle ereport(ERROR) */
@@ -325,6 +325,16 @@ BackgroundWriterMain(const void *startup_data, size_t startup_data_len)
 		{
 			/* Ask for notification at next buffer allocation */
 			StrategyNotifyBgWriter(MyProcNumber);
+
+			/*
+			 * The hibernation sleep can last many times BgWriterDelay, and
+			 * the next ProcessMainLoopInterrupts() is only at the top of the
+			 * loop after it.  Deliver any wait records buffered this cycle
+			 * before sleeping so the consumer's view does not go stale for
+			 * the whole hibernation.  This is a safe point.
+			 */
+			pgstat_drain_wait_events_if_pending();
+
 			/* Sleep ... */
 			(void) WaitLatch(MyLatch,
 							 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
