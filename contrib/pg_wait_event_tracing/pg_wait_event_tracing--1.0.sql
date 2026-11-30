@@ -185,7 +185,9 @@ GRANT EXECUTE ON FUNCTION pg_wait_event_tracing_get_processes() TO pg_read_all_s
 -- payload.  fixed_ns_per_record repeats one batch with a regular pattern (a
 -- lower bound: the branch predictor learns it); random_ns_per_record cycles
 -- 64 distinct batches of random events, tranches and log-uniform durations,
--- and is the figure the design gate is judged on.  Superuser only.
+-- and is the figure the design gate is judged on.  At n = 1536 the 64 batches
+-- are about 2.3 MiB and stream from L3, where a real drain finds its buffer in
+-- L1/L2, so the figure is slightly pessimistic for loads.  Superuser only.
 CREATE FUNCTION pg_wait_event_tracing_bench_drain(
     n int4,
     k int4 DEFAULT 200,

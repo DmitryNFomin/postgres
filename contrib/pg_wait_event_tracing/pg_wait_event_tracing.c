@@ -8,9 +8,10 @@
  * buffered records to registered consumers at safe points.  This module is
  * such a consumer.  Nothing here runs inside a wait site: the drain callback
  * accounts a batch of records into a per-process statistics payload that
- * lives in a DSA area, lets other sessions read it, and is the only code that
- * needs locks or allocation, which it uses only the first time it runs in a
- * process.
+ * lives in a DSA area and lets other sessions read it.  The callback is
+ * throw-free: it takes no lock and allocates nothing, because the payload is
+ * attached beforehand by reconcile, which is where locks and allocation (and
+ * errors) belong.
  *
  * Lifecycle.  pwet_reconcile() is the sole owner of everything that has to
  * be switched on and off: the consumer registration, core's timing enable
@@ -56,24 +57,31 @@
  * only if capture is configured on when the library is loaded, so a server
  * started with capture = off has no custom kind and the statistics flush and
  * snapshot code paths are untouched.  Per process the module then does
- * nothing at all at start; when the setting is changed at run time the
- * postmaster registers one transaction callback so that processes forked
- * afterwards complete the change, and removes it again when the setting goes
- * back to off.  Nothing runs per statement, per transaction, per wait, per
- * statistics flush or per snapshot.  The one-time work of the library load
- * is sizing the event index, the shared memory request and the GUCs.  A
- * process that enables capture and later switches it off is brought back to
- * exactly that state (the exit callback stays registered and does nothing).
+ * nothing at all at start; when the setting is changed to on at run time by
+ * a reload the postmaster registers one transaction callback (at every reload
+ * with capture on) so that processes forked afterwards complete the change,
+ * and removes it again when the setting goes back to off.  Nothing runs per
+ * statement, per transaction, per wait, per statistics flush or per
+ * snapshot.  The one-time work of the library load is sizing the event index,
+ * the shared memory request and the GUCs.  A process that enables capture and
+ * later switches it off is brought back to exactly that state (the exit
+ * callback stays registered and only clears the process's slot at exit).
  *
  * Processes forked after a run-time switch from off to on (the kind does not
  * exist then, so there is no start hook): a backend completes the pending
  * change in the commit of its start-up transaction, through the transaction
- * callback it inherited from the postmaster.  An auxiliary or other process
- * without transactions that is started after the switch (a restart after a
- * crash, an I/O worker launched later) starts without capturing and picks the
- * setting up at the next change of the setting.  Under EXEC_BACKEND no
- * callback is inherited and a new backend picks the change up at its first
- * transaction that sets the level or calls one of the module's functions.
+ * callback it inherited from the postmaster.  A process that runs no
+ * transaction and is started after the switch (an auxiliary process restarted
+ * after a crash, an I/O worker launched later, a restarted walreceiver, a
+ * background worker that never connects to a database) starts without
+ * capturing, and picks the setting up at the next reload: a plain
+ * pg_reload_conf() is enough, because a reload runs the assign hook in every
+ * process whose value comes from the configuration files, whether or not the
+ * value changed.  (The autovacuum launcher also runs no start-up transaction,
+ * but completes the change at its first own transaction.)  Under EXEC_BACKEND
+ * there is no such gap: a child restores the postmaster's current value
+ * before the library is preloaded in it, so it registers the kind and
+ * captures from its start like a server that started with capture on.
  *
  * Coexistence edge.  The module disables core's timing only if it enabled it
  * and a buffer still exists.  If another consumer disables and later enables
@@ -911,7 +919,10 @@ pwet_attach_payload(void)
 
 	pwet_identity_publish();
 
+	/* test point with pwet_lock held; loaded here, run through the cache */
+	INJECTION_POINT_LOAD("pg-wait-event-tracing-attach-locked");
 	LWLockAcquire(pwet_lock, LW_EXCLUSIVE);
+	INJECTION_POINT_CACHED("pg-wait-event-tracing-attach-locked", NULL);
 	if (DsaPointerIsValid(slot->stats_ptr))
 		dsa_free(pwet_stats_dsa, slot->stats_ptr);
 	slot->stats_ptr = ptr;
@@ -1324,7 +1335,8 @@ pwet_reconcile_if_pending(void)
 static inline bool
 pwet_in_postmaster_reload(void)
 {
-	return !IsUnderPostmaster && !process_shared_preload_libraries_in_progress;
+	return IsPostmasterEnvironment && !IsUnderPostmaster &&
+		!process_shared_preload_libraries_in_progress;
 }
 
 /*
@@ -1343,10 +1355,18 @@ pwet_assign_capture(int newval, void *extra)
 	pwet_forced_off = false;
 
 	if (pwet_registered)
-		pwet_set_tag(newval == PWET_CAPTURE_OFF ? PWET_LEVEL_OFF : PWET_LEVEL_STATS);
+		pwet_set_tag(newval == PWET_CAPTURE_OFF ?
+					 PWET_LEVEL_OFF : PWET_LEVEL_STATS);
 
 	if (pwet_at_safe_point())
+	{
+		/*
+		 * loads the test point for the unsafe branch below (no cost
+		 * otherwise)
+		 */
+		INJECTION_POINT_LOAD("pg-wait-event-tracing-assign-register");
 		pwet_reconcile();
+	}
 	else
 	{
 		/*
@@ -1369,8 +1389,8 @@ pwet_assign_capture(int newval, void *extra)
 		 * Reconcile keeps the registration if the level is on and removes it
 		 * again otherwise.
 		 *
-		 * The postmaster registers it too when the setting is changed by a
-		 * reload (not while the library is loading): the processes it forks
+		 * The postmaster registers it too at every reload with capture on
+		 * (not while the library is loading): the processes it forks
 		 * afterwards inherit the callback and the pending change, and a
 		 * backend completes it in the commit of its start-up transaction.
 		 * Going back to off, the postmaster removes it again, so that an off
@@ -1378,13 +1398,21 @@ pwet_assign_capture(int newval, void *extra)
 		 *
 		 * The allocation can fail, and this hook can run in a commit that has
 		 * already been recorded, where an error is a PANIC.  Hold-offs are
-		 * put back and the change stays pending; no LWLock is released here,
-		 * because the caller may hold some (the reason for being at an unsafe
-		 * point), and the code in the PG_TRY takes none.
+		 * put back and the change stays pending.  No LWLock is released here:
+		 * the code inside the PG_TRY takes none, and the lock state of a
+		 * commit or abort in progress is not ours to change.  An error is
+		 * caught only if it is still an ERROR: in a critical section it is a
+		 * PANIC, and during proc_exit a FATAL, and there is nothing to
+		 * register at exit anyway.  FlushErrorState() empties the whole error
+		 * stack, so an error that an outer handler is still processing would
+		 * be lost too; the only error raised here is an out-of-memory in a
+		 * 24-byte allocation, and core's own handlers copy or emit the error
+		 * before they run code that could get here.
 		 */
 		if (newval != PWET_CAPTURE_OFF)
 		{
-			if (!pwet_exiting && !pwet_xact_registered &&
+			if (!pwet_exiting && !proc_exit_inprogress &&
+				!pwet_xact_registered &&
 				(pwet_process_ready() || pwet_in_postmaster_reload()))
 			{
 				MemoryContext oldcxt = CurrentMemoryContext;
@@ -1393,6 +1421,8 @@ pwet_assign_capture(int newval, void *extra)
 				pwet_save_holdoffs(&holdoffs);
 				PG_TRY();
 				{
+					INJECTION_POINT_CACHED("pg-wait-event-tracing-assign-register",
+										   NULL);
 					RegisterXactCallback(pwet_xact_callback, NULL);
 					pwet_xact_registered = true;
 				}
@@ -1514,10 +1544,10 @@ pwet_exit(int code, Datum arg)
  * Called once in every process that runs BaseInit(), by pgstat_initialize();
  * the custom statistics kind exists only if capture was configured on when
  * the library was loaded.  Registers the exit callback first, then reconciles
- * if capture is configured.  The postmaster's statics are inherited by a forked child and
- * a child of EXEC_BACKEND has run the assign hook before it gets here, so
- * "wanted" and "pending" may already be set; what has to hold is that
- * nothing is registered yet.
+ * if capture is configured.  The postmaster's statics are inherited by a
+ * forked child and a child of EXEC_BACKEND has run the assign hook before it
+ * gets here, so "wanted" and "pending" may already be set; what has to hold
+ * is that nothing is registered yet.
  */
 static void
 pwet_pgstat_init_backend(void)
@@ -2215,7 +2245,10 @@ pg_wait_event_tracing_get_processes(PG_FUNCTION_ARGS)
  *   random_ns_per_record  PWET_BENCH_BATCHES distinct batches with random
  *                         events, tranches and log-uniform durations
  *                         (2^7..2^25 ns), cycled k times in total.  The gate
- *                         is judged on this one.
+ *                         is judged on this one.  At n = 1536 the 64 batches
+ *                         are about 2.3 MiB of records, which stream from L3,
+ *                         whereas a real drain finds its buffer in L1/L2: the
+ *                         figure is slightly pessimistic for the loads.
  *
  * The process's own capture state, payload and published counters are not
  * touched.
@@ -2255,8 +2288,12 @@ pwet_bench_fill_random(WaitEventRecord *recs, int n, pg_prng_state *prng)
 				(uint32) pg_prng_uint64_range(prng, 1, 32);
 		else
 		{
-			uint32		cls = pwet_bench_classes[pg_prng_uint64_range(prng, 0, lengthof(pwet_bench_classes) - 1)];
-			int			nev = pwet_class_n[cls >> 24];
+			int			ncls = lengthof(pwet_bench_classes);
+			uint32		cls;
+			int			nev;
+
+			cls = pwet_bench_classes[pg_prng_uint64_range(prng, 0, ncls - 1)];
+			nev = pwet_class_n[cls >> 24];
 
 			recs[i].wait_event_info = cls |
 				(uint32) pg_prng_uint64_range(prng, 0, Max(nev, 1) - 1);

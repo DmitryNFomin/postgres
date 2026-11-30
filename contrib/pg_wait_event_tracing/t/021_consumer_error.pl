@@ -10,8 +10,17 @@
 # callback, so no "enabled but dropping" state can last.  The injection point
 # "pg-wait-event-tracing-attach" makes the attach fail.  Afterwards the
 # capture setting must work again: in a backend the next SET reconciles at
-# once, and in an auxiliary process the next change of the setting by a
-# reload does.
+# once, and in an auxiliary process the next reload does (a plain
+# pg_reload_conf(): a reload runs the assign hook in every process whose
+# value comes from the configuration files, whether or not the value changed).
+#
+# Two more test points cover the catches that put hold-off counters and locks
+# back: an attach that fails with pwet_lock held (the handler must release the
+# lock before it restores the counters), and an error in the transaction
+# callback registration of the assign hook while a COMMIT reverts a SET LOCAL
+# (the commit must succeed, the change stays pending).  Both check that the
+# session can still be cancelled, which shows that its hold-off counts are
+# sane, that no other session blocks, and that nothing crashes.
 #
 # The drain callback is throw-free and has no error path of its own; the
 # hold-off regression case of the callback (an error caught while an idle
@@ -36,6 +45,7 @@ $node->append_conf(
 	'postgresql.conf', qq(
 shared_preload_libraries = 'pg_wait_event_tracing'
 debug_parallel_query = off
+autovacuum = off
 ));
 $node->start;
 $node->safe_psql('postgres', 'CREATE EXTENSION pg_wait_event_tracing');
@@ -46,6 +56,27 @@ my $STATE = q(SELECT level || ' ' || registered || ' ' || timing_enabled
 	|| ' ' || pending || ' ' || reconcile_failed || ' ' || xact_callback
 	FROM pg_wait_event_tracing_processes WHERE pid = pg_backend_pid());
 my $FAILED = 'off false false false true false';
+
+# Cancel the session's next pg_sleep from another session and check that it
+# ends with "canceling statement" and that the session goes on: the proof that
+# the interrupt hold-off counts are sane.
+sub cancel_works
+{
+	my ($sess) = @_;
+	my $pid = $sess->query_safe('SELECT pg_backend_pid()');
+
+	$sess->query_safe('\\set ON_ERROR_STOP 0');
+	$sess->query_until(qr/sleeping/,
+		"\\echo sleeping\nSELECT pg_sleep(120);\n");
+	$node->poll_query_until('postgres',
+		"SELECT wait_event = 'PgSleep' FROM pg_stat_activity WHERE pid = $pid"
+	) or die "the session never started to sleep";
+	$node->safe_psql('postgres', "SELECT pg_cancel_backend($pid)");
+	my ($out, $err) = $sess->query('SELECT 42');
+	my $ok = ($out eq '42' && $sess->{stderr} =~ /canceling statement/);
+	$sess->{stderr} = '';
+	return $ok;
+}
 
 # Failure lines of the log since $offset; with $not_backends only those of
 # server processes that are not client backends (a connection made while the
@@ -118,6 +149,81 @@ $node->safe_psql('postgres', "SELECT injection_points_detach('$point')");
 $S->query_safe('SET pg_wait_event_tracing.capture = off');
 
 # ---------------------------------------------------------------------
+# An attach that fails with pwet_lock held: the error handler must release
+# the lock first and put the hold-off counters back afterwards.
+# ---------------------------------------------------------------------
+my $lpoint = 'pg-wait-event-tracing-attach-locked';
+my $S3 = $node->background_psql('postgres');
+my $pid3 = $S3->query_safe('SELECT pg_backend_pid()');
+
+$node->safe_psql('postgres',
+	"SELECT injection_points_attach('$lpoint', 'error')");
+$offset = -s $node->logfile;
+# The reset in the same transaction takes pwet_lock exclusively: it would wait
+# for ever for a lock that the handler had not released (the end of the
+# transaction would release it, but this is before that).
+is($S3->query_safe(
+		"SET pg_wait_event_tracing.capture = stats \\; "
+		  . "SELECT count(*) FROM (SELECT pg_stat_reset_wait_event_timing_all()) t \\; "
+		  . "$STATE;"),
+	"1\n$FAILED",
+	'an attach that fails with pwet_lock held turns the process off synchronously, and the lock is free'
+);
+is(failures($offset), 1, '...with one LOG line');
+like(slurp_file($node->logfile, $offset),
+	qr/error triggered for injection point $lpoint/,
+	'...which is the error raised inside the lock');
+ok(cancel_works($S3),
+	'the session can still be cancelled: hold-off counts are sane');
+
+$node->safe_psql('postgres', "SELECT injection_points_detach('$lpoint')");
+my $S4 = $node->background_psql('postgres');
+is($S4->query_safe(
+		"BEGIN; SET pg_wait_event_tracing.capture = stats; $STATE; COMMIT;"),
+	'stats true true false false true',
+	'another session takes pwet_lock and enables capture without blocking');
+$S4->quit;
+is($S3->query_safe(
+		"BEGIN; SET pg_wait_event_tracing.capture = stats; $STATE; COMMIT;"),
+	'stats true true false false true',
+	'the failed session recovers with its next SET');
+$S3->query_safe('SET pg_wait_event_tracing.capture = off');
+is($node->safe_psql('postgres', 'SELECT 1'), '1', 'the server is up');
+ok(!$node->log_contains(qr/TRAP|terminated by signal|was terminated/, $offset),
+	'no crash');
+$S3->quit;
+
+# ---------------------------------------------------------------------
+# The assign hook's catch at commit: SET LOCAL ... = off reverts inside
+# CommitTransaction() with interrupts held, and the registration of the
+# transaction callback fails.  The commit must succeed, the change must stay
+# pending, and the session must keep working.
+# ---------------------------------------------------------------------
+my $apoint = 'pg-wait-event-tracing-assign-register';
+my $PENDING = 'off false false true false false';
+$S->query_safe('SET pg_wait_event_tracing.capture = stats');
+$node->safe_psql('postgres',
+	"SELECT injection_points_attach('$apoint', 'error')");
+$offset = -s $node->logfile;
+is($S->query_safe(
+		"BEGIN; SET LOCAL pg_wait_event_tracing.capture = off; COMMIT; $STATE;"),
+	$PENDING,
+	'a failed callback registration in the commit-time revert leaves the change pending'
+);
+$node->safe_psql('postgres', "SELECT injection_points_detach('$apoint')");
+is($S->query_safe('SELECT 1'), '1', 'the commit succeeded and the session works');
+is($S->query_safe($STATE), $PENDING, '...and the change is still pending');
+ok(cancel_works($S), '...and the session can be cancelled');
+is($S->query_safe(
+		"SET pg_wait_event_tracing.capture = stats \\; $STATE;"),
+	'stats true true false false true',
+	'the next SET completes the change');
+$S->query_safe('SET pg_wait_event_tracing.capture = off');
+ok(!$node->log_contains(qr/TRAP|terminated by signal|was terminated/, $offset),
+	'no crash');
+is(failures($offset), 0, 'and the failure of the registration is silent');
+
+# ---------------------------------------------------------------------
 # An auxiliary process, through a reload: it has no statement, no commit
 # and no module call that could complete anything later, so the attach
 # failure must leave it at off by itself.
@@ -158,8 +264,10 @@ is( $node->safe_psql(
 	)),
 	'0', 'no auxiliary process is left enabled, registered or pending');
 
-# Other processes (I/O workers, launchers) fail at their own pace after the
-# three above; let the count settle before looking for retries.
+# Other processes (I/O workers) fail at their own pace after the three above;
+# let the count settle before looking for retries.  Autovacuum is off, because
+# a worker started after the reload would inherit the change and log a failure
+# of its own, which is not a retry.
 $node->safe_psql('postgres', 'CHECKPOINT');
 sleep(1);
 my $logged = failures($offset, 1);
@@ -168,15 +276,12 @@ sleep(1);
 is(failures($offset, 1), $logged,
 	'...and nothing is retried or logged again');
 
-# The next change of the setting reconciles again and now succeeds.
+# The next reload reconciles again and now succeeds, without any change of the
+# value: the assign hook runs in every process at every reload.
 $node->safe_psql('postgres', "SELECT injection_points_detach('$point')");
-$node->safe_psql(
-	'postgres', q(
-	ALTER SYSTEM SET pg_wait_event_tracing.capture = 'trace';
-	SELECT pg_reload_conf();
-));
-ok( $node->poll_query_until('postgres', aux_state('true', 'trace', 'false')),
-	'a reload that changes the setting clears the failure and enables them');
+$node->safe_psql('postgres', 'SELECT pg_reload_conf()');
+ok( $node->poll_query_until('postgres', aux_state('true', 'stats', 'false')),
+	'a plain reload clears the failure and enables them');
 
 $node->safe_psql(
 	'postgres', q(
