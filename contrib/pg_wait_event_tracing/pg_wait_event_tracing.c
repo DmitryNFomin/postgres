@@ -93,8 +93,23 @@
  * other sessions: approximate within a row, and on a 32-bit platform a read
  * can be torn when a counter crosses 2^32.
  *
- * Capture level "trace" is accepted, shown as such in the process view, and
- * behaves like "stats" in this version.
+ * Trace level.  At "trace" the module also keeps a per-process ring of
+ * individual waits and statement markers in DSA.  Statement hooks (parse,
+ * plan, executor start/run/finish/end, ProcessUtility) and a subtransaction
+ * callback are installed by reconcile only when a process enters trace, and
+ * removed again when the process leaves it if the global hook pointer is
+ * still ours (otherwise they stay as inert pass-throughs that test the
+ * level first).  The hooks do not touch the ring: a marker is appended to a
+ * small backend-local queue and the 16-bit epoch of the context tag is
+ * advanced, so a wait that starts afterwards carries the number of markers
+ * queued before it.  The drain callback merges the queue and the records by
+ * epoch, so ring order is program order, and synthesizes Idle and
+ * IdleInTransaction markers from the tag bits of a ClientRead record.
+ * Statement nesting depth is never stored: it is the number of this module's
+ * ErrorContextCallback frames on error_context_stack, counted when a marker
+ * is written.  The queue is flushed only right after a drain (a direct flush
+ * would write markers before records that are still buffered); xact
+ * callbacks run with interrupts held and only queue.
  *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *
@@ -110,9 +125,13 @@
 #include "catalog/pg_authid.h"
 #include "catalog/pg_type_d.h"
 #include "common/pg_prng.h"
+#include "executor/executor.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
+#include "nodes/queryjumble.h"
+#include "optimizer/planner.h"
+#include "parser/analyze.h"
 #include "pgstat.h"
 #include "port/atomics.h"
 #include "port/pg_bitutils.h"
@@ -125,6 +144,7 @@
 #include "storage/procarray.h"
 #include "storage/procnumber.h"
 #include "storage/shmem.h"
+#include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/backend_status.h"
@@ -137,6 +157,7 @@
 #include "utils/tuplestore.h"
 #include "utils/wait_classes.h"
 #include "utils/wait_event.h"
+#include "utils/wait_event_timing.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_wait_event_tracing",
@@ -151,6 +172,9 @@ PG_FUNCTION_INFO_V1(pg_wait_event_tracing_capacity);
 PG_FUNCTION_INFO_V1(pg_wait_event_tracing_hooks_installed);
 PG_FUNCTION_INFO_V1(pg_wait_event_tracing_get_processes);
 PG_FUNCTION_INFO_V1(pg_wait_event_tracing_bench_drain);
+PG_FUNCTION_INFO_V1(pg_get_backend_wait_event_trace);
+PG_FUNCTION_INFO_V1(pg_get_wait_event_trace);
+PG_FUNCTION_INFO_V1(pg_stat_clear_orphaned_wait_event_rings);
 
 PGDLLEXPORT void _PG_init(void);
 
@@ -168,6 +192,7 @@ PGDLLEXPORT void _PG_init(void);
 #define PWET_CONTROL_NAME "pg_wait_event_tracing"
 #define PWET_CONTROL_STRUCT_NAME "pg_wait_event_tracing control"
 #define PWET_STATS_DSA_NAME "pg_wait_event_tracing_stats"
+#define PWET_TRACE_DSA_NAME "pg_wait_event_tracing_trace"
 #define PWET_NUM_SLOTS (MaxBackends + NUM_AUXILIARY_PROCS)
 
 #define PWET_HISTOGRAM_BUCKETS 32
@@ -188,21 +213,37 @@ PGDLLEXPORT void _PG_init(void);
  * The context tag that core copies into every record at wait start and never
  * interprets:
  *
- *   [31:21] MAGIC (0x5E7)   [20:19] LEVEL   [18:0] reserved for the trace level
+ *   [31:21] MAGIC (0x5E7)  [20:19] LEVEL  [18] IN_UTILITY  [17] AFTER_STATEMENT
+ *   [16] IN_XACT  [15:0] EPOCH
  *
  * LEVEL: 0 = off (the record is discarded), 1 = stats, 2 = trace, 3 reserved.
  * A record without the magic was tagged by someone else (another consumer in
- * the same process) and is accounted as stats.
+ * the same process) and is accounted as stats.  The other fields mean
+ * something only at LEVEL 2:
+ *
+ *   EPOCH           number of markers this process had queued, mod 2^16, when
+ *                   the wait started: the record sits between marker EPOCH-1
+ *                   and marker EPOCH
+ *   AFTER_STATEMENT the last statement-level marker ended a top-level
+ *                   statement (no executor or utility call is open)
+ *   IN_UTILITY      a utility statement is running (COPY FROM STDIN waiting
+ *                   for data is not idle)
+ *   IN_XACT         a transaction that can still commit is open
  */
 #define PWET_TAG_MAGIC			0x5E7
 #define PWET_TAG_MAGIC_SHIFT	21
 #define PWET_TAG_LEVEL_SHIFT	19
 #define PWET_TAG_LEVEL_MASK		0x3
+#define PWET_TAG_IN_UTILITY		(1U << 18)
+#define PWET_TAG_AFTER_STMT		(1U << 17)
+#define PWET_TAG_IN_XACT		(1U << 16)
+#define PWET_TAG_EPOCH_MASK		0xFFFFU
 #define PWET_TAG(level) \
 	(((uint32) PWET_TAG_MAGIC << PWET_TAG_MAGIC_SHIFT) | \
 	 ((uint32) (level) << PWET_TAG_LEVEL_SHIFT))
 #define PWET_LEVEL_OFF			0
 #define PWET_LEVEL_STATS		1
+#define PWET_LEVEL_TRACE		2
 
 /* Bits of PwetSlot.pub_flags, the state published for the process view */
 #define PWET_PUB_REGISTERED		0x01
@@ -272,6 +313,82 @@ typedef struct PwetStats
 } PwetStats;
 
 /*
+ * Trace ring.  Record types: 0 wait, 1 QueryStart, 3 ExecStart, 4 ExecEnd,
+ * 5 UtilityStart, 6 UtilityEnd, 7 TxnCommit, 8 TxnAbort, 9 Idle,
+ * 10 IdleInTransaction, 11 Dropped (type 2 is unused, as in the earlier
+ * implementation).  Field use by type:
+ *
+ *   wait      a = wait_event_info, b = duration_ns; timestamp = wait end
+ *   markers   a = query_id, b = depth (executor depth for the statement
+ *             markers, utility depth for TxnCommit/TxnAbort, 0 for Idle)
+ *   Dropped   a = number of waits core dropped, b = their total time
+ *
+ * seq is position-encoded: while record number pos is written it is
+ * 2 * pos + 1, afterwards 2 * pos + 2, so a reader accepts a slot only if it
+ * holds exactly the record it expects, before and after copying it.
+ */
+#define PWET_TRACE_WAIT 0
+#define PWET_TRACE_QUERY_START 1
+#define PWET_TRACE_EXEC_START 3
+#define PWET_TRACE_EXEC_END 4
+#define PWET_TRACE_UTILITY_START 5
+#define PWET_TRACE_UTILITY_END 6
+#define PWET_TRACE_TXN_COMMIT 7
+#define PWET_TRACE_TXN_ABORT 8
+#define PWET_TRACE_IDLE 9
+#define PWET_TRACE_IDLE_IN_XACT 10
+#define PWET_TRACE_DROPPED 11
+
+#define PWET_TRACE_FREE 0
+#define PWET_TRACE_ACTIVE 1
+#define PWET_TRACE_ORPHANED 2
+
+typedef struct PwetTraceRecord
+{
+	pg_atomic_uint32 seq;
+	uint8		record_type;
+	uint8		pad[3];
+	int64		timestamp_ns;
+	int64		a;
+	int64		b;
+} PwetTraceRecord;
+
+StaticAssertDecl(sizeof(PwetTraceRecord) == 32,
+				 "PwetTraceRecord must be exactly 32 bytes");
+
+/* A record as copied out by a reader */
+typedef struct PwetTraceCopy
+{
+	uint8		record_type;
+	int64		timestamp_ns;
+	int64		a;
+	int64		b;
+} PwetTraceCopy;
+
+typedef struct PwetTraceState
+{
+	pg_atomic_uint64 write_pos;
+	uint32		ring_mask;
+	uint32		pad;
+	PwetTraceRecord records[FLEXIBLE_ARRAY_MEMBER];
+} PwetTraceState;
+
+/* A statement marker waiting in the backend-local queue */
+typedef struct PwetQueuedMarker
+{
+	uint64		seq;			/* marker number, the epoch it opens */
+	int64		ts_ns;
+	int64		query_id;
+	int32		depth;
+	uint8		type;
+} PwetQueuedMarker;
+
+#define PWET_QUEUE_SIZE 256
+#define PWET_QUEUE_FLUSH_AT 192
+/* the window between the oldest queued marker and the next never reaches this */
+#define PWET_EPOCH_CLAMP 32767
+
+/*
  * One entry per possible ProcNumber, always resident in fixed shared memory.
  *
  * owner_pid/owner_start identify the process that owns this slot's published
@@ -298,6 +415,17 @@ typedef struct PwetSlot
 	pg_atomic_uint64 pub_dropped_waits;
 	pg_atomic_uint64 pub_dropped_ns;
 	pg_atomic_uint64 pub_markers_dropped;
+
+	/*
+	 * The trace ring has its own ownership token: on exit it is orphaned, not
+	 * freed, and keeps its producer's identity until a successor reclaims it
+	 * or an administrator sweeps it.  Protected by pwet_lock; the unlocked
+	 * reads of trace_state are only shortcuts.
+	 */
+	dsa_pointer trace_ptr;
+	uint8		trace_state;	/* PWET_TRACE_FREE/ACTIVE/ORPHANED */
+	int			trace_owner_pid;
+	TimestampTz trace_owner_start;
 } PwetSlot;
 
 typedef struct PwetDenseClass
@@ -340,6 +468,7 @@ static int	pwet_capture = PWET_CAPTURE_OFF;
 static int	pwet_max_tranches = 192;
 static int	pwet_trace_buffer_records = WAIT_EVENT_BUF_DEFAULT_CAP; /* used by trace */
 static bool pwet_drain_at_idle = false;
+static int	pwet_trace_ring_size = 4096;	/* KB, power of two */
 
 /*
  * Event index.  Sized once in _PG_init() from the running binary, so every
@@ -355,6 +484,7 @@ static int	pwet_nflat = 0;
 static PwetSlot *pwet_ctl;
 static LWLock *pwet_lock;
 static dsa_area *pwet_stats_dsa;
+static dsa_area *pwet_trace_dsa;
 
 /*
  * Process-local lifecycle state.  The first block is what pwet_reconcile()
@@ -366,9 +496,27 @@ static bool pwet_registered = false;	/* our consumer is in core's registry */
 static bool pwet_we_enabled_timing = false; /* we turned core's timing on */
 static bool pwet_xact_registered = false;
 static bool pwet_enable_attempted = false;	/* enable started, not completed */
-static uint32 pwet_hooks_installed = 0; /* bitmask of statement hooks; none
-										 * yet */
+static uint32 pwet_hooks_installed = 0; /* bitmask of statement hooks */
+static bool pwet_subxact_registered = false;
+static bool pwet_unhook_pending = false;	/* unhook waits for depth 0 */
+static int	pwet_buf_cap = 0;	/* capacity we asked core for */
 static PwetStats *pwet_my_stats = NULL; /* payload attached */
+static PwetTraceState *pwet_my_ring = NULL; /* trace ring attached */
+static dsa_pointer pwet_attaching_ring_ptr = InvalidDsaPointer;
+static uint32 pwet_trace_records_per_ring = 0;
+
+/* The context tag, kept as shadow fields (see PWET_TAG_*) */
+static uint32 pwet_tag_level = PWET_LEVEL_OFF;
+static uint32 pwet_tag_flags = 0;	/* IN_UTILITY | AFTER_STMT | IN_XACT */
+
+/* Marker queue: backend-local, merged into the ring by the drain callback */
+static PwetQueuedMarker *pwet_queue = NULL;
+static int	pwet_queue_head = 0;
+static int	pwet_queue_count = 0;
+static uint64 pwet_marker_seq_next = 0; /* markers queued, never restarts */
+static uint64 pwet_last_idle_epoch = UINT64_MAX;
+static uint64 pwet_drain_generation = 0;
+static uint64 pwet_n_markers_dropped = 0;
 
 static bool pwet_reconcile_pending = false;
 static bool pwet_reconcile_failed = false;
@@ -397,6 +545,8 @@ static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 static void pwet_pgstat_init_backend(void);
 static void pwet_exit(int code, Datum arg);
 static void pwet_xact_callback(XactEvent event, void *arg);
+static void pwet_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+								  SubTransactionId parentSubid, void *arg);
 static void pwet_drain_cb(const WaitEventRecord *records, int nrecords,
 						  uint64 dropped_count, uint64 dropped_ns, void *arg);
 static void pwet_reconcile(void);
@@ -734,6 +884,10 @@ pwet_shmem_startup(void)
 			pg_atomic_init_u64(&s->pub_dropped_waits, 0);
 			pg_atomic_init_u64(&s->pub_dropped_ns, 0);
 			pg_atomic_init_u64(&s->pub_markers_dropped, 0);
+			s->trace_ptr = InvalidDsaPointer;
+			s->trace_state = PWET_TRACE_FREE;
+			s->trace_owner_pid = 0;
+			s->trace_owner_start = 0;
 		}
 	}
 }
@@ -842,6 +996,7 @@ pwet_publish_counters(void)
 	pg_atomic_write_u64(&slot->pub_records, pwet_n_records);
 	pg_atomic_write_u64(&slot->pub_dropped_waits, pwet_n_dropped_waits);
 	pg_atomic_write_u64(&slot->pub_dropped_ns, pwet_n_dropped_ns);
+	pg_atomic_write_u64(&slot->pub_markers_dropped, pwet_n_markers_dropped);
 }
 
 /*
@@ -961,6 +1116,382 @@ pwet_release_payload(void)
 }
 
 /* ----------------------------------------------------------------------
+ * Trace: ring, tag, marker queue
+ * ----------------------------------------------------------------------
+ */
+
+static bool
+pwet_ensure_trace_dsa(void)
+{
+	bool		found;
+
+	if (pwet_trace_dsa != NULL)
+		return true;
+
+	pwet_trace_dsa = GetNamedDSA(PWET_TRACE_DSA_NAME, &found);
+	return pwet_trace_dsa != NULL;
+}
+
+static uint32
+pwet_ring_records(void)
+{
+	if (pwet_trace_records_per_ring == 0)
+		pwet_trace_records_per_ring =
+			(uint32) pwet_trace_ring_size * 1024U /
+			(uint32) sizeof(PwetTraceRecord);
+	return pwet_trace_records_per_ring;
+}
+
+/*
+ * Allocate and publish this process's trace ring.  Called by reconcile when
+ * the process enters trace, never from the drain callback or at exit.  May
+ * throw; a chunk allocated and not yet published is freed by the caller's
+ * handler (pwet_attaching_ring_ptr).  A ring left behind by a predecessor of
+ * this ProcNumber is reclaimed here.
+ */
+static void
+pwet_attach_ring(void)
+{
+	PwetSlot   *slot = &pwet_ctl[MyProcNumber];
+	PwetTraceState *ts;
+	dsa_pointer ptr;
+
+	if (!pwet_ensure_trace_dsa())
+		ereport(ERROR,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("could not attach to the wait event trace memory")));
+
+	ptr = dsa_allocate_extended(pwet_trace_dsa,
+								add_size(offsetof(PwetTraceState, records),
+										 mul_size(pwet_ring_records(),
+												  sizeof(PwetTraceRecord))),
+								DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
+	if (!DsaPointerIsValid(ptr))
+		ereport(ERROR,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("out of shared memory for the wait event trace")));
+	pwet_attaching_ring_ptr = ptr;
+
+	ts = dsa_get_address(pwet_trace_dsa, ptr);
+	pg_atomic_init_u64(&ts->write_pos, 0);
+	ts->ring_mask = pwet_ring_records() - 1;
+
+	LWLockAcquire(pwet_lock, LW_EXCLUSIVE);
+	if (DsaPointerIsValid(slot->trace_ptr))
+		dsa_free(pwet_trace_dsa, slot->trace_ptr);
+	slot->trace_ptr = ptr;
+	slot->trace_state = PWET_TRACE_ACTIVE;
+	slot->trace_owner_pid = MyProcPid;
+	slot->trace_owner_start = MyStartTimestamp;
+	pg_atomic_fetch_add_u32(&slot->generation, 1);
+	LWLockRelease(pwet_lock);
+
+	pwet_attaching_ring_ptr = InvalidDsaPointer;
+	pwet_my_ring = ts;
+}
+
+/* A live step-down (trace to stats or off): free the ring.  May throw. */
+static void
+pwet_release_ring(void)
+{
+	PwetSlot   *slot;
+
+	if (pwet_my_ring == NULL)
+		return;
+	if (pwet_ctl == NULL || pwet_trace_dsa == NULL)
+	{
+		pwet_my_ring = NULL;
+		return;
+	}
+
+	slot = &pwet_ctl[MyProcNumber];
+	LWLockAcquire(pwet_lock, LW_EXCLUSIVE);
+	if (DsaPointerIsValid(slot->trace_ptr))
+	{
+		dsa_free(pwet_trace_dsa, slot->trace_ptr);
+		slot->trace_ptr = InvalidDsaPointer;
+		slot->trace_state = PWET_TRACE_FREE;
+		slot->trace_owner_pid = 0;
+		slot->trace_owner_start = 0;
+		pg_atomic_fetch_add_u32(&slot->generation, 1);
+	}
+	LWLockRelease(pwet_lock);
+	pwet_my_ring = NULL;
+}
+
+/*
+ * At process exit the ring becomes post-mortem data: ORPHANED, owner
+ * identity kept, readable until a successor reclaims it or an administrator
+ * sweeps it.
+ */
+static void
+pwet_orphan_ring(void)
+{
+	PwetSlot   *slot;
+
+	if (pwet_my_ring == NULL || pwet_ctl == NULL)
+	{
+		pwet_my_ring = NULL;
+		return;
+	}
+	slot = &pwet_ctl[MyProcNumber];
+	pwet_my_ring = NULL;
+	LWLockAcquire(pwet_lock, LW_EXCLUSIVE);
+	if (DsaPointerIsValid(slot->trace_ptr))
+	{
+		slot->trace_state = PWET_TRACE_ORPHANED;
+		pg_atomic_fetch_add_u32(&slot->generation, 1);
+	}
+	LWLockRelease(pwet_lock);
+}
+
+/*
+ * Append one record.  Single writer.  write_pos moves first and the slot's
+ * seq is odd until the fields are complete, so a reader that sees the new
+ * write_pos can still tell the slot is in flight.  No allocation, lock or
+ * ereport.
+ */
+static inline void
+pwet_ring_write(uint8 type, int64 ts_ns, int64 a, int64 b)
+{
+	PwetTraceState *ring = pwet_my_ring;
+	uint64		pos = pg_atomic_read_u64(&ring->write_pos);
+	PwetTraceRecord *rec = &ring->records[pos & ring->ring_mask];
+	uint32		seq = (uint32) (pos * 2 + 1);
+
+	pg_atomic_write_u64(&ring->write_pos, pos + 1);
+
+#ifdef USE_ASSERT_CHECKING
+
+	/*
+	 * Test point: a wait record is in flight (write_pos advanced, seq odd),
+	 * the hazard the readers' identity check exists for.  Only in a build with
+	 * assertions: the lookup of an injection point is a cost per record.
+	 */
+	if (type == PWET_TRACE_WAIT)
+		INJECTION_POINT("pg-wait-event-tracing-trace-after-write-pos", NULL);
+#endif
+
+	pg_atomic_write_u32(&rec->seq, seq);
+	pg_write_barrier();
+	rec->record_type = type;
+	rec->timestamp_ns = ts_ns;
+	rec->a = a;
+	rec->b = b;
+	pg_write_barrier();
+	pg_atomic_write_u32(&rec->seq, seq + 1);
+}
+
+/* Copy record number pos out of a ring; false if the slot is not exactly it. */
+static inline bool
+pwet_ring_read(PwetTraceState *ts, uint64 pos, PwetTraceCopy *out)
+{
+	PwetTraceRecord *rec = &ts->records[pos & ts->ring_mask];
+	uint32		expect = (uint32) (pos * 2 + 2);
+
+	if (pg_atomic_read_u32(&rec->seq) != expect)
+		return false;
+	pg_read_barrier();
+	out->record_type = rec->record_type;
+	out->timestamp_ns = rec->timestamp_ns;
+	out->a = rec->a;
+	out->b = rec->b;
+	pg_read_barrier();
+	return pg_atomic_read_u32(&rec->seq) == expect;
+}
+
+/*
+ * The tag as the shadow fields say it.  Below trace only MAGIC and LEVEL are
+ * set.  A plain store inside core; callable anywhere.
+ */
+static inline void
+pwet_tag_publish(void)
+{
+	uint32		tag = PWET_TAG(pwet_tag_level);
+
+	if (pwet_tag_level == PWET_LEVEL_TRACE)
+		tag |= pwet_tag_flags |
+			((uint32) pwet_marker_seq_next & PWET_TAG_EPOCH_MASK);
+	pgstat_set_wait_event_context(tag);
+}
+
+static void
+pwet_set_tag(int level)
+{
+	pwet_tag_level = (uint32) level;
+	pwet_tag_publish();
+}
+
+static inline int64
+pwet_now_ns(void)
+{
+	instr_time	now;
+
+	INSTR_TIME_SET_CURRENT(now);
+	return INSTR_TIME_GET_NANOSEC(now);
+}
+
+/*
+ * Queue one marker and advance the epoch.  The queue is the only place a
+ * marker is written to: nothing here may drain (xact callbacks run with
+ * interrupts held).  When it is full the marker is dropped and counted; the
+ * epoch still advances, so later records merge after every marker that is
+ * still queued, but never beyond PWET_EPOCH_CLAMP markers past the oldest
+ * queued one, which keeps the 16-bit epoch unambiguous.
+ */
+static void
+pwet_queue_marker(uint8 type, int64 query_id, int32 depth)
+{
+	PwetQueuedMarker *m;
+
+	if (pwet_queue == NULL)
+		return;
+
+	if (pwet_queue_count >= PWET_QUEUE_SIZE)
+	{
+		pwet_n_markers_dropped++;
+		if (pwet_marker_seq_next - pwet_queue[pwet_queue_head].seq <
+			PWET_EPOCH_CLAMP)
+			pwet_marker_seq_next++;
+		if (pwet_identity_set)
+			pg_atomic_write_u64(&pwet_ctl[MyProcNumber].pub_markers_dropped,
+								pwet_n_markers_dropped);
+		return;
+	}
+
+	m = &pwet_queue[(pwet_queue_head + pwet_queue_count) % PWET_QUEUE_SIZE];
+	m->seq = pwet_marker_seq_next++;
+	m->ts_ns = pwet_now_ns();
+	m->query_id = query_id;
+	m->depth = depth;
+	m->type = type;
+	pwet_queue_count++;
+}
+
+/* Write the oldest queued marker to the ring and drop it from the queue. */
+static inline void
+pwet_queue_write_head(void)
+{
+	PwetQueuedMarker *m = &pwet_queue[pwet_queue_head];
+
+	pwet_ring_write(m->type, m->ts_ns, m->query_id, m->depth);
+	pwet_queue_head = (pwet_queue_head + 1) % PWET_QUEUE_SIZE;
+	pwet_queue_count--;
+}
+
+/*
+ * Write every queued marker.  Legal only when nothing is buffered that
+ * should come before them: right after a drain, or with no buffer at all.
+ * Without a ring the markers are dropped and counted (the exit path and a
+ * failed attach).
+ */
+static void
+pwet_flush_markers(void)
+{
+	if (pwet_queue_count == 0)
+		return;
+
+	if (pwet_my_ring == NULL)
+	{
+		pwet_n_markers_dropped += pwet_queue_count;
+		pwet_queue_count = 0;
+		pwet_queue_head = 0;
+		if (pwet_identity_set)
+			pg_atomic_write_u64(&pwet_ctl[MyProcNumber].pub_markers_dropped,
+								pwet_n_markers_dropped);
+		return;
+	}
+
+	Assert(wait_event_report_state.buf == NULL ||
+		   wait_event_report_state.buf->count == 0);
+	while (pwet_queue_count > 0)
+		pwet_queue_write_head();
+}
+
+/* Deliver everything buffered, then write the markers that follow it. */
+static void
+pwet_drain_and_flush(void)
+{
+	if (pwet_registered && wait_event_report_state.buf != NULL &&
+		!pwet_in_callback)
+		pgstat_drain_wait_events();
+	pwet_flush_markers();
+}
+
+/* ----------------------------------------------------------------------
+ * Trace: nesting depth by frames on error_context_stack
+ * ----------------------------------------------------------------------
+ */
+
+/*
+ * Each executor-side hook (planner, ExecutorStart/Run/Finish/End) and
+ * ProcessUtility puts a frame on error_context_stack around its chained
+ * call, at the trace level only, and takes it off again on return.  A depth
+ * is the number of frames of its kind on the stack, counted where a depth is
+ * needed.  An error that unwinds a hook needs no code here: every recovery
+ * point restores error_context_stack, and a frame pushed after it is gone
+ * with it, so depths are right after any unwind without PG_TRY or counters.
+ * The frame's callback does nothing, so no message gains a CONTEXT line; the
+ * kind is in the argument so that no linker folds two empty functions.
+ */
+typedef enum PwetFrameKind
+{
+	PWET_FRAME_EXEC = 0,
+	PWET_FRAME_UTILITY = 1,
+} PwetFrameKind;
+
+typedef struct PwetDepths
+{
+	int			exec;
+	int			utility;
+} PwetDepths;
+
+typedef struct PwetFrame
+{
+	ErrorContextCallback cb;	/* must be first */
+} PwetFrame;
+
+static void
+pwet_frame_callback(void *arg)
+{
+}
+
+static pg_noinline PwetDepths
+pwet_frame_depths(void)
+{
+	ErrorContextCallback *e;
+	PwetDepths	d = {0, 0};
+
+	for (e = error_context_stack; e != NULL; e = e->previous)
+	{
+		if (e->callback != pwet_frame_callback)
+			continue;
+		if ((uintptr_t) e->arg == PWET_FRAME_EXEC)
+			d.exec++;
+		else
+			d.utility++;
+	}
+	return d;
+}
+
+static pg_always_inline void
+pwet_frame_push(PwetFrame *frame, PwetFrameKind kind)
+{
+	frame->cb.callback = pwet_frame_callback;
+	frame->cb.arg = (void *) (uintptr_t) kind;
+	frame->cb.previous = error_context_stack;
+	error_context_stack = &frame->cb;
+}
+
+/* Normal return of the hook that pushed the frame: it is on top. */
+static pg_always_inline void
+pwet_frame_pop(PwetFrame *frame)
+{
+	Assert(error_context_stack == &frame->cb || error_context_stack == NULL);
+	error_context_stack = frame->cb.previous;
+}
+
+/* ----------------------------------------------------------------------
  * The drain callback
  * ----------------------------------------------------------------------
  */
@@ -982,9 +1513,42 @@ pwet_apply_pending_reset(void)
 }
 
 /*
- * Account one batch into the attached payload.  No allocation, no lock, no
- * ereport, no catalog access: it can run from any CHECK_FOR_INTERRUPTS(), in
- * any memory context and transaction state.
+ * The trace half of one record: queued markers that precede it, a
+ * synthesized Idle if it is the first ClientRead after a statement ended, and
+ * the wait itself.  The record's 16-bit epoch is unwrapped against the
+ * 64-bit marker counter: it is at most that counter, and by the queue-window
+ * invariant (markers leave the queue only after a drain) less than 32768
+ * below it.
+ */
+static inline void
+pwet_trace_record(const WaitEventRecord *rec)
+{
+	uint32		tag = rec->context;
+	uint64		epoch = pwet_marker_seq_next -
+	(uint16) ((uint32) pwet_marker_seq_next - (tag & PWET_TAG_EPOCH_MASK));
+
+	while (pwet_queue_count > 0 && pwet_queue[pwet_queue_head].seq < epoch)
+		pwet_queue_write_head();
+
+	if (rec->wait_event_info == WAIT_EVENT_CLIENT_READ &&
+		(tag & (PWET_TAG_AFTER_STMT | PWET_TAG_IN_UTILITY)) ==
+		PWET_TAG_AFTER_STMT && epoch != pwet_last_idle_epoch)
+	{
+		pwet_last_idle_epoch = epoch;
+		pwet_ring_write((tag & PWET_TAG_IN_XACT) ?
+						PWET_TRACE_IDLE_IN_XACT : PWET_TRACE_IDLE,
+						rec->end_ns - rec->duration_ns, 0, 0);
+	}
+
+	pwet_ring_write(PWET_TRACE_WAIT, rec->end_ns, rec->wait_event_info,
+					rec->duration_ns);
+}
+
+/*
+ * Account one batch into the attached payload, and at the trace level into
+ * the ring.  No allocation, no lock, no ereport, no catalog access: it can
+ * run from any CHECK_FOR_INTERRUPTS(), in any memory context and transaction
+ * state.
  */
 static void
 pwet_account_batch(const WaitEventRecord *records, int nrecords,
@@ -993,6 +1557,7 @@ pwet_account_batch(const WaitEventRecord *records, int nrecords,
 	PwetStats  *st = pwet_my_stats;
 	PwetTimingEntry *flat = pwet_flat_events(st);
 	bool		in_bracket = false;
+	bool		to_ring = (pwet_my_ring != NULL);
 	int			counted = 0;
 	int			i;
 
@@ -1040,6 +1605,25 @@ pwet_account_batch(const WaitEventRecord *records, int nrecords,
 		counted++;
 	}
 
+	/*
+	 * The ring, as a second pass so that the statistics loop above is the one
+	 * of the stats level, untouched: records tagged for trace, in order.  Every
+	 * record the statistics accounted or counted as overflow is here too.  A
+	 * record tagged for trace before the ring exists is stats only.
+	 */
+	if (unlikely(to_ring))
+	{
+		for (i = 0; i < nrecords; i++)
+		{
+			uint32		tag = records[i].context;
+
+			if ((tag >> PWET_TAG_MAGIC_SHIFT) == PWET_TAG_MAGIC &&
+				((tag >> PWET_TAG_LEVEL_SHIFT) & PWET_TAG_LEVEL_MASK) ==
+				PWET_LEVEL_TRACE)
+				pwet_trace_record(&records[i]);
+		}
+	}
+
 	if (in_bracket)
 		pwet_struct_end(st);
 
@@ -1049,17 +1633,34 @@ pwet_account_batch(const WaitEventRecord *records, int nrecords,
 		st->dropped_ns += (int64) dropped_ns;
 		pwet_n_dropped_waits += dropped_count;
 		pwet_n_dropped_ns += dropped_ns;
+
+		/*
+		 * Placed after the batch's last record and before the markers still
+		 * queued: core does not say when the dropped waits happened.
+		 */
+		if (to_ring && pwet_level == PWET_CAPTURE_TRACE)
+			pwet_ring_write(PWET_TRACE_DROPPED,
+							nrecords > 0 ? records[nrecords - 1].end_ns :
+							pwet_now_ns(),
+							(int64) dropped_count, (int64) dropped_ns);
 	}
 
+	/* every wait that ended before now is in this batch: the rest follow it */
+	if (to_ring)
+		while (pwet_queue_count > 0)
+			pwet_queue_write_head();
+
+	pwet_drain_generation++;
 	pwet_n_drains++;
 	pwet_n_records += counted;
 	pwet_publish_counters();
 }
 
 /*
- * The drain callback.  Throw-free: the payload is attached by reconcile, so
- * this only accounts the batch.  With no payload (not attached yet, released,
- * or the process is exiting) the batch is dropped.
+ * The drain callback.  Throw-free: the payload and ring are attached by
+ * reconcile, so this only accounts the batch.  With no payload (not attached
+ * yet, released, or the process is exiting) the batch is dropped.  The
+ * callback has no PG_TRY (core's own handler empties the buffer).
  */
 static void
 pwet_drain_cb(const WaitEventRecord *records, int nrecords,
@@ -1071,6 +1672,470 @@ pwet_drain_cb(const WaitEventRecord *records, int nrecords,
 	pwet_in_callback = true;
 	pwet_account_batch(records, nrecords, dropped_count, dropped_ns);
 	pwet_in_callback = false;
+}
+
+/* ----------------------------------------------------------------------
+ * Trace: markers and statement hooks
+ * ----------------------------------------------------------------------
+ */
+
+#define PWET_HOOK_PARSE		0x01
+#define PWET_HOOK_PLANNER	0x02
+#define PWET_HOOK_EXEC_START	0x04
+#define PWET_HOOK_EXEC_RUN	0x08
+#define PWET_HOOK_EXEC_FINISH	0x10
+#define PWET_HOOK_EXEC_END	0x20
+#define PWET_HOOK_UTILITY	0x40
+
+static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
+static planner_hook_type prev_planner_hook = NULL;
+static ExecutorStart_hook_type prev_ExecutorStart_hook = NULL;
+static ExecutorRun_hook_type prev_ExecutorRun_hook = NULL;
+static ExecutorFinish_hook_type prev_ExecutorFinish_hook = NULL;
+static ExecutorEnd_hook_type prev_ExecutorEnd_hook = NULL;
+static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
+
+static void pwet_post_parse_analyze(ParseState *pstate, Query *query,
+									const JumbleState *jstate);
+static PlannedStmt *pwet_planner(Query *parse, const char *query_string,
+								 int cursorOptions, ParamListInfo boundParams,
+								 ExplainState *es);
+static void pwet_ExecutorStart(QueryDesc *queryDesc, int eflags);
+static void pwet_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
+							 uint64 count);
+static void pwet_ExecutorFinish(QueryDesc *queryDesc);
+static void pwet_ExecutorEnd(QueryDesc *queryDesc);
+static void pwet_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
+								bool readOnlyTree,
+								ProcessUtilityContext context,
+								ParamListInfo params,
+								QueryEnvironment *queryEnv,
+								DestReceiver *dest, QueryCompletion *qc);
+
+/*
+ * Install the statement hooks that are not installed yet, each bit set only
+ * after its hook is in place.  A hook that an earlier trace episode left
+ * installed (another module chained on top of it) is still in the chain and
+ * is only reactivated by the level test.  Called by reconcile only.
+ */
+static void
+pwet_install_hooks(void)
+{
+#define PWET_INSTALL(bit, global, prev, fn) \
+	do { \
+		if (!(pwet_hooks_installed & (bit))) \
+		{ \
+			prev = global; \
+			global = fn; \
+			pwet_hooks_installed |= (bit); \
+		} \
+	} while (0)
+
+	PWET_INSTALL(PWET_HOOK_PARSE, post_parse_analyze_hook,
+				 prev_post_parse_analyze_hook, pwet_post_parse_analyze);
+	PWET_INSTALL(PWET_HOOK_PLANNER, planner_hook, prev_planner_hook,
+				 pwet_planner);
+	PWET_INSTALL(PWET_HOOK_EXEC_START, ExecutorStart_hook,
+				 prev_ExecutorStart_hook, pwet_ExecutorStart);
+	PWET_INSTALL(PWET_HOOK_EXEC_RUN, ExecutorRun_hook,
+				 prev_ExecutorRun_hook, pwet_ExecutorRun);
+	PWET_INSTALL(PWET_HOOK_EXEC_FINISH, ExecutorFinish_hook,
+				 prev_ExecutorFinish_hook, pwet_ExecutorFinish);
+	PWET_INSTALL(PWET_HOOK_EXEC_END, ExecutorEnd_hook,
+				 prev_ExecutorEnd_hook, pwet_ExecutorEnd);
+	PWET_INSTALL(PWET_HOOK_UTILITY, ProcessUtility_hook,
+				 prev_ProcessUtility_hook, pwet_ProcessUtility);
+#undef PWET_INSTALL
+}
+
+/*
+ * Unhook if head (B2): each hook whose global still points at us gets its
+ * saved predecessor back; one that another module has chained on top of
+ * stays installed and inert (it tests the level first).  The prev_*
+ * pointers are left alone, because an invocation of ours that is still on
+ * the stack calls through them.  Not while a frame of ours is on the stack
+ * (a SET ... = off inside a statement run under our hooks): that is
+ * remembered and completed at the next point that finds none.
+ */
+static void
+pwet_unhook_if_head(void)
+{
+	PwetDepths	d;
+
+	if (pwet_hooks_installed == 0)
+	{
+		pwet_unhook_pending = false;
+		return;
+	}
+
+	d = pwet_frame_depths();
+	if (d.exec > 0 || d.utility > 0)
+	{
+		pwet_unhook_pending = true;
+		return;
+	}
+
+#define PWET_UNHOOK(bit, global, prev, fn) \
+	do { \
+		if ((pwet_hooks_installed & (bit)) && global == (fn)) \
+		{ \
+			global = prev; \
+			pwet_hooks_installed &= ~(uint32) (bit); \
+		} \
+	} while (0)
+
+	PWET_UNHOOK(PWET_HOOK_PARSE, post_parse_analyze_hook,
+				prev_post_parse_analyze_hook, pwet_post_parse_analyze);
+	PWET_UNHOOK(PWET_HOOK_PLANNER, planner_hook, prev_planner_hook,
+				pwet_planner);
+	PWET_UNHOOK(PWET_HOOK_EXEC_START, ExecutorStart_hook,
+				prev_ExecutorStart_hook, pwet_ExecutorStart);
+	PWET_UNHOOK(PWET_HOOK_EXEC_RUN, ExecutorRun_hook, prev_ExecutorRun_hook,
+				pwet_ExecutorRun);
+	PWET_UNHOOK(PWET_HOOK_EXEC_FINISH, ExecutorFinish_hook,
+				prev_ExecutorFinish_hook, pwet_ExecutorFinish);
+	PWET_UNHOOK(PWET_HOOK_EXEC_END, ExecutorEnd_hook, prev_ExecutorEnd_hook,
+				pwet_ExecutorEnd);
+	PWET_UNHOOK(PWET_HOOK_UTILITY, ProcessUtility_hook,
+				prev_ProcessUtility_hook, pwet_ProcessUtility);
+#undef PWET_UNHOOK
+
+	/* what is left is inert and stays; nothing more to wait for */
+	pwet_unhook_pending = false;
+}
+
+static inline bool
+pwet_tracing(void)
+{
+	return pwet_level == PWET_CAPTURE_TRACE;
+}
+
+/*
+ * May this code drain right now?  Hooks run in places where interrupts are
+ * held (ExecutorEnd from AtAbort_Portals()), where core's drain is not
+ * allowed.
+ */
+static inline bool
+pwet_can_drain_here(void)
+{
+	return InterruptHoldoffCount == 0 && CritSectionCount == 0 &&
+		!proc_exit_inprogress && !pwet_in_callback && !pwet_exiting;
+}
+
+/*
+ * After a marker at a hook: drain and flush if the queue is getting full, or
+ * if this ended a top-level statement and drain_at_idle asks for the drain
+ * (so other sessions see an idle backend's last statement).
+ */
+static inline void
+pwet_after_marker(bool top_level_end)
+{
+	if (((top_level_end && pwet_drain_at_idle) ||
+		 pwet_queue_count >= PWET_QUEUE_FLUSH_AT) &&
+		pwet_can_drain_here())
+		pwet_drain_and_flush();
+}
+
+/*
+ * The marker functions.  Each queues its marker, then applies the state
+ * machine to the tag bits: start markers open a statement (AFTER_STATEMENT
+ * off); ExecEnd and UtilityEnd end it only at executor and utility depth 0;
+ * a transaction end only at utility depth 0.  Every marker also refreshes
+ * IN_UTILITY and IN_XACT.  The new tag is published once, at the end.
+ */
+static void
+pwet_marker_start(uint8 type, int64 query_id)
+{
+	PwetDepths	d = pwet_frame_depths();
+
+	pwet_queue_marker(type, query_id, d.exec);
+	pwet_tag_flags &= ~(PWET_TAG_AFTER_STMT | PWET_TAG_IN_UTILITY |
+						PWET_TAG_IN_XACT);
+	/* UtilityStart is queued before its frame is pushed */
+	if (d.utility > 0 || type == PWET_TRACE_UTILITY_START)
+		pwet_tag_flags |= PWET_TAG_IN_UTILITY;
+	if (IsTransactionState())
+		pwet_tag_flags |= PWET_TAG_IN_XACT;
+	pwet_tag_publish();
+	pwet_after_marker(false);
+}
+
+static void
+pwet_marker_end(uint8 type, int64 query_id)
+{
+	PwetDepths	d = pwet_frame_depths();
+	bool		top = (d.exec == 0 && d.utility == 0);
+
+	pwet_queue_marker(type, query_id, d.exec);
+	pwet_tag_flags &= ~(PWET_TAG_IN_UTILITY | PWET_TAG_IN_XACT);
+	if (top)
+		pwet_tag_flags |= PWET_TAG_AFTER_STMT;
+	if (d.utility > 0)
+		pwet_tag_flags |= PWET_TAG_IN_UTILITY;
+	if (IsTransactionState())
+		pwet_tag_flags |= PWET_TAG_IN_XACT;
+	pwet_tag_publish();
+	pwet_after_marker(top);
+}
+
+/* utility depth for TxnCommit/TxnAbort; 0 at process exit */
+static int32
+pwet_txn_marker_depth(void)
+{
+	if (proc_exit_inprogress)
+		return 0;
+	return pwet_frame_depths().utility;
+}
+
+static void
+pwet_marker_txn(uint8 type)
+{
+	int32		depth = pwet_txn_marker_depth();
+
+	pwet_queue_marker(type, 0, depth);
+	if (depth == 0)
+	{
+		/* statement over; IsTransactionState() is already false here */
+		pwet_tag_flags |= PWET_TAG_AFTER_STMT;
+		pwet_tag_flags &= ~PWET_TAG_IN_XACT;
+	}
+	pwet_tag_publish();
+}
+
+static void
+pwet_post_parse_analyze(ParseState *pstate, Query *query,
+						const JumbleState *jstate)
+{
+	if (prev_post_parse_analyze_hook != NULL)
+		prev_post_parse_analyze_hook(pstate, query, jstate);
+
+	if (unlikely(pwet_unhook_pending) && !pwet_tracing())
+	{
+		pwet_unhook_if_head();
+		pwet_publish_flags();
+	}
+	if (pwet_tracing())
+		pwet_marker_start(PWET_TRACE_QUERY_START, query->queryId);
+}
+
+static PlannedStmt *
+pwet_planner(Query *parse, const char *query_string, int cursorOptions,
+			 ParamListInfo boundParams, ExplainState *es)
+{
+	PwetFrame	frame;
+	PlannedStmt *result;
+	bool		traced = pwet_tracing();
+
+	if (traced)
+		pwet_frame_push(&frame, PWET_FRAME_EXEC);
+	if (prev_planner_hook != NULL)
+		result = prev_planner_hook(parse, query_string, cursorOptions,
+								   boundParams, es);
+	else
+		result = standard_planner(parse, query_string, cursorOptions,
+								  boundParams, es);
+	if (traced)
+		pwet_frame_pop(&frame);
+
+	return result;
+}
+
+static void
+pwet_ExecutorStart(QueryDesc *queryDesc, int eflags)
+{
+	PwetFrame	frame;
+	bool		traced = pwet_tracing();
+
+	if (traced)
+	{
+		pwet_marker_start(PWET_TRACE_EXEC_START,
+						  queryDesc->plannedstmt->queryId);
+		pwet_frame_push(&frame, PWET_FRAME_EXEC);
+	}
+	if (prev_ExecutorStart_hook != NULL)
+		prev_ExecutorStart_hook(queryDesc, eflags);
+	else
+		standard_ExecutorStart(queryDesc, eflags);
+	if (traced)
+		pwet_frame_pop(&frame);
+}
+
+static void
+pwet_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+{
+	PwetFrame	frame;
+	bool		traced = pwet_tracing();
+
+	if (traced)
+		pwet_frame_push(&frame, PWET_FRAME_EXEC);
+	if (prev_ExecutorRun_hook != NULL)
+		prev_ExecutorRun_hook(queryDesc, direction, count);
+	else
+		standard_ExecutorRun(queryDesc, direction, count);
+	if (traced)
+		pwet_frame_pop(&frame);
+}
+
+static void
+pwet_ExecutorFinish(QueryDesc *queryDesc)
+{
+	PwetFrame	frame;
+	bool		traced = pwet_tracing();
+
+	if (traced)
+		pwet_frame_push(&frame, PWET_FRAME_EXEC);
+	if (prev_ExecutorFinish_hook != NULL)
+		prev_ExecutorFinish_hook(queryDesc);
+	else
+		standard_ExecutorFinish(queryDesc);
+	if (traced)
+		pwet_frame_pop(&frame);
+}
+
+static void
+pwet_ExecutorEnd(QueryDesc *queryDesc)
+{
+	int64		query_id = queryDesc->plannedstmt->queryId;
+	PwetFrame	frame;
+	bool		traced = pwet_tracing();
+
+	if (traced)
+		pwet_frame_push(&frame, PWET_FRAME_EXEC);
+	if (prev_ExecutorEnd_hook != NULL)
+		prev_ExecutorEnd_hook(queryDesc);
+	else
+		standard_ExecutorEnd(queryDesc);
+	if (traced)
+		pwet_frame_pop(&frame);
+
+	/* waits inside the end call carry the epoch before this marker */
+	if (pwet_tracing())
+		pwet_marker_end(PWET_TRACE_EXEC_END, query_id);
+}
+
+/*
+ * ProcessUtility.  UtilityEnd is also written when the statement fails: an
+ * error raised inside a nested utility statement can be caught by an
+ * EXCEPTION block of the procedure or DO block around it, and the statement
+ * would otherwise stay open in the utility level that the attribution rule
+ * computes from the markers.  That needs a PG_TRY, which is therefore only
+ * in the traced path, which is a function of its own so that the sigjmp_buf
+ * stays out of the hook at every other level, and only for a statement
+ * whose UtilityStart was written.  The frame is pushed inside the PG_TRY, so
+ * the PG_CATCH has already lost it when it writes UtilityEnd.  The catch only
+ * queues a marker; it never drains.
+ */
+static pg_noinline void
+pwet_ProcessUtility_traced(PlannedStmt *pstmt, const char *queryString,
+						   bool readOnlyTree, ProcessUtilityContext context,
+						   ParamListInfo params, QueryEnvironment *queryEnv,
+						   DestReceiver *dest, QueryCompletion *qc)
+{
+	int64		query_id = pstmt->queryId;
+	PwetFrame	frame;
+
+	pwet_marker_start(PWET_TRACE_UTILITY_START, query_id);
+
+	PG_TRY();
+	{
+		pwet_frame_push(&frame, PWET_FRAME_UTILITY);
+		if (prev_ProcessUtility_hook != NULL)
+			prev_ProcessUtility_hook(pstmt, queryString, readOnlyTree,
+									 context, params, queryEnv, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString, readOnlyTree,
+									context, params, queryEnv, dest, qc);
+		pwet_frame_pop(&frame);
+	}
+	PG_CATCH();
+	{
+		if (pwet_tracing())
+			pwet_marker_end(PWET_TRACE_UTILITY_END, query_id);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	/* pstmt may be freed by now (ROLLBACK and the like): not used below */
+	if (pwet_tracing())
+		pwet_marker_end(PWET_TRACE_UTILITY_END, query_id);
+}
+
+static void
+pwet_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
+					bool readOnlyTree, ProcessUtilityContext context,
+					ParamListInfo params, QueryEnvironment *queryEnv,
+					DestReceiver *dest, QueryCompletion *qc)
+{
+	int64		query_id;
+
+	if (pwet_tracing())
+	{
+		pwet_ProcessUtility_traced(pstmt, queryString, readOnlyTree, context,
+								   params, queryEnv, dest, qc);
+		return;
+	}
+
+	query_id = pstmt->queryId;
+	if (prev_ProcessUtility_hook != NULL)
+		prev_ProcessUtility_hook(pstmt, queryString, readOnlyTree, context,
+								 params, queryEnv, dest, qc);
+	else
+		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+								params, queryEnv, dest, qc);
+
+	/* this very statement can have switched capture to trace (SET) */
+	if (pwet_tracing())
+		pwet_marker_end(PWET_TRACE_UTILITY_END, query_id);
+}
+
+/*
+ * Subtransaction callback, registered at trace only.  It keeps IN_XACT
+ * right across the events that happen after a statement's last marker:
+ * START_SUB sets it (the new subtransaction is in progress), COMMIT_SUB sets
+ * it without asking IsTransactionState() (the subtransaction is already
+ * TRANS_COMMIT there although its parent is in progress), ABORT_SUB clears
+ * it.  At ABORT_SUB it also walks the frames: a statement that failed inside
+ * a savepoint at top level never reaches ExecutorEnd or UtilityEnd, and
+ * PostgresMain() has already cleared error_context_stack, so with no frame of
+ * ours left the statement is over (AFTER_STATEMENT, not IN_UTILITY); inside
+ * a PL/pgSQL EXCEPTION block the enclosing hooks' frames are still there and
+ * the enclosing hook ends the statement.
+ */
+static void
+pwet_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+					  SubTransactionId parentSubid, void *arg)
+{
+	if (pwet_exiting || !pwet_tracing())
+		return;
+
+	switch (event)
+	{
+		case SUBXACT_EVENT_START_SUB:
+			if (IsTransactionState())
+				pwet_tag_flags |= PWET_TAG_IN_XACT;
+			else
+				pwet_tag_flags &= ~PWET_TAG_IN_XACT;
+			break;
+		case SUBXACT_EVENT_COMMIT_SUB:
+			pwet_tag_flags |= PWET_TAG_IN_XACT;
+			break;
+		case SUBXACT_EVENT_ABORT_SUB:
+			{
+				PwetDepths	d = pwet_frame_depths();
+
+				pwet_tag_flags &= ~PWET_TAG_IN_XACT;
+				if (d.utility > 0)
+					pwet_tag_flags |= PWET_TAG_IN_UTILITY;
+				else
+					pwet_tag_flags &= ~PWET_TAG_IN_UTILITY;
+				if (d.exec == 0 && d.utility == 0)
+					pwet_tag_flags |= PWET_TAG_AFTER_STMT;
+			}
+			break;
+		default:
+			return;
+	}
+	pwet_tag_publish();
 }
 
 /* ----------------------------------------------------------------------
@@ -1119,11 +2184,76 @@ pwet_error_recover(MemoryContext oldcxt, const PwetHoldoffs *holdoffs)
 	MemoryContextSwitchTo(oldcxt);
 }
 
+/*
+ * Set up what the trace level needs, each step only if it is not done yet and
+ * its flag set only after it succeeded: the marker queue, the ring, the
+ * statement hooks and the subtransaction callback.  May throw.  The ring
+ * comes before the hooks so that a failure leaves no hook behind.
+ */
 static void
-pwet_set_tag(int level)
+pwet_trace_setup(void)
 {
-	/* core keeps the tag only while a buffer exists */
-	pgstat_set_wait_event_context(PWET_TAG(level));
+	if (pwet_queue == NULL)
+	{
+		PwetQueuedMarker *q = MemoryContextAlloc(TopMemoryContext,
+												 PWET_QUEUE_SIZE *
+												 sizeof(PwetQueuedMarker));
+
+		pwet_queue_head = 0;
+		pwet_queue_count = 0;
+		pwet_queue = q;
+	}
+	if (pwet_my_ring == NULL)
+		pwet_attach_ring();
+	pwet_install_hooks();
+	if (!pwet_subxact_registered)
+	{
+		RegisterSubXactCallback(pwet_subxact_callback, NULL);
+		pwet_subxact_registered = true;
+	}
+}
+
+/*
+ * Undo the trace level.  Whatever is buffered is delivered first and then the
+ * markers behind it are written (the only legal order, B5-window); the ring is
+ * freed, the queue released, the subtransaction callback removed and the
+ * hooks that are still ours taken out.  Idempotent, and valid for a partly
+ * set up trace level.  May throw (ring release).
+ */
+static void
+pwet_trace_teardown(void)
+{
+	pwet_tag_flags = 0;
+
+	if (pwet_queue != NULL)
+	{
+		pwet_drain_and_flush();
+		pfree(pwet_queue);
+		pwet_queue = NULL;
+		pwet_queue_head = 0;
+		pwet_queue_count = 0;
+	}
+	if (pwet_my_ring != NULL)
+		pwet_release_ring();
+	if (pwet_subxact_registered)
+	{
+		UnregisterSubXactCallback(pwet_subxact_callback, NULL);
+		pwet_subxact_registered = false;
+	}
+	pwet_unhook_if_head();
+}
+
+/* Change core's buffer capacity if it is ours and differs.  May throw. */
+static void
+pwet_resize_buffer(int cap)
+{
+	if (pwet_we_enabled_timing && wait_event_report_state.buf != NULL &&
+		pwet_buf_cap != cap)
+	{
+		pgstat_set_wait_event_timing_enabled(true, cap);
+		pwet_buf_cap = cap;
+		pgstat_set_wait_event_drain_interval(WAIT_EVENT_DRAIN_INTERVAL_NS);
+	}
 }
 
 /* Bring the process in line with the wanted level.  May throw. */
@@ -1138,6 +2268,9 @@ pwet_reconcile_steps(void)
 
 	if (want != PWET_CAPTURE_OFF)
 	{
+		int			cap = (want == PWET_CAPTURE_TRACE) ?
+			pwet_trace_buffer_records : WAIT_EVENT_BUF_DEFAULT_CAP;
+
 		if (!pwet_registered)
 		{
 			/*
@@ -1158,6 +2291,7 @@ pwet_reconcile_steps(void)
 				pwet_exit_registered = true;
 			}
 			pwet_identity_publish();
+
 			pgstat_register_wait_event_consumer(pwet_drain_cb, NULL);
 			pwet_registered = true;
 			pwet_we_enabled_timing = false;
@@ -1166,10 +2300,10 @@ pwet_reconcile_steps(void)
 		if (!pwet_we_enabled_timing && wait_event_report_state.buf == NULL)
 		{
 			pwet_enable_attempted = true;
-			pgstat_set_wait_event_timing_enabled(true,
-												 WAIT_EVENT_BUF_DEFAULT_CAP);
+			pgstat_set_wait_event_timing_enabled(true, cap);
 			pwet_enable_attempted = false;
 			pwet_we_enabled_timing = true;
+			pwet_buf_cap = cap;
 			pgstat_set_wait_event_drain_interval(WAIT_EVENT_DRAIN_INTERVAL_NS);
 		}
 
@@ -1180,16 +2314,54 @@ pwet_reconcile_steps(void)
 		if (pwet_my_stats == NULL)
 			pwet_attach_payload();
 
-		/*
-		 * The tag is set once per reconcile.  The trace level is not
-		 * implemented yet: its records are tagged, and accounted, as stats.
-		 */
-		pwet_set_tag(PWET_LEVEL_STATS);
-
 		if (!pwet_xact_registered)
 		{
 			RegisterXactCallback(pwet_xact_callback, NULL);
 			pwet_xact_registered = true;
+		}
+
+		if (want == PWET_CAPTURE_TRACE)
+		{
+			bool		entering = (pwet_level != PWET_CAPTURE_TRACE);
+
+			if (entering)
+			{
+				/*
+				 * Records already buffered, tagged for trace before there is
+				 * a ring, are delivered now and count as stats.  The tag is
+				 * set and the queue exists only after this.
+				 */
+				if (wait_event_report_state.buf != NULL)
+					pgstat_drain_wait_events();
+				pwet_resize_buffer(cap);
+			}
+			pwet_trace_setup();
+			if (entering)
+			{
+				/*
+				 * Tag at entry: no statement open (AFTER_STATEMENT, so the
+				 * next ClientRead is an Idle), IN_XACT as it is, the epoch
+				 * continuing the marker counter, and no Idle written yet.
+				 */
+				pwet_tag_flags = PWET_TAG_AFTER_STMT |
+					(IsTransactionState() ? PWET_TAG_IN_XACT : 0);
+				pwet_last_idle_epoch = UINT64_MAX;
+			}
+			pwet_set_tag(PWET_LEVEL_TRACE);
+		}
+		else
+		{
+			if (pwet_level == PWET_CAPTURE_TRACE || pwet_queue != NULL ||
+				pwet_my_ring != NULL)
+			{
+				/* new records are stats; those buffered keep their tag */
+				pwet_set_tag(PWET_LEVEL_STATS);
+				pwet_trace_teardown();
+				pwet_resize_buffer(cap);
+			}
+			else
+				pwet_trace_teardown();
+			pwet_set_tag(PWET_LEVEL_STATS);
 		}
 		pwet_level = want;
 	}
@@ -1203,9 +2375,9 @@ pwet_reconcile_steps(void)
 		{
 			/*
 			 * Turning timing off drains first, and our callback accounts the
-			 * batch by each record's own level; unregistering drains again if
-			 * timing stays on for another consumer.  Timing that we did not
-			 * enable is left on.
+			 * batch by each record's own level (the ring is still there);
+			 * unregistering drains again if timing stays on for another
+			 * consumer.  Timing that we did not enable is left on.
 			 */
 			if ((pwet_we_enabled_timing &&
 				 wait_event_report_state.buf != NULL) ||
@@ -1218,12 +2390,16 @@ pwet_reconcile_steps(void)
 		}
 		pwet_we_enabled_timing = false;
 
+		pwet_trace_teardown();
+
 		if (pwet_drain_interval_armed)
 		{
 			pgstat_set_wait_event_drain_interval(WAIT_EVENT_DRAIN_INTERVAL_NS);
 			pwet_drain_interval_armed = false;
 		}
-		if (pwet_xact_registered)
+
+		/* an unhook still waiting for depth 0 needs the callback's PRE_COMMIT */
+		if (pwet_xact_registered && !pwet_unhook_pending)
 		{
 			UnregisterXactCallback(pwet_xact_callback, NULL);
 			pwet_xact_registered = false;
@@ -1308,6 +2484,9 @@ pwet_reconcile(void)
 		if (DsaPointerIsValid(pwet_attaching_ptr) && pwet_stats_dsa != NULL)
 			dsa_free(pwet_stats_dsa, pwet_attaching_ptr);
 		pwet_attaching_ptr = InvalidDsaPointer;
+		if (DsaPointerIsValid(pwet_attaching_ring_ptr) && pwet_trace_dsa != NULL)
+			dsa_free(pwet_trace_dsa, pwet_attaching_ring_ptr);
+		pwet_attaching_ring_ptr = InvalidDsaPointer;
 		ereport(LOG,
 				(errmsg("pg_wait_event_tracing: could not change the capture level, capture is turned off in this process: %s",
 						edata->message)));
@@ -1324,7 +2503,7 @@ pwet_reconcile(void)
 static void
 pwet_reconcile_if_pending(void)
 {
-	if (pwet_reconcile_pending && pwet_at_safe_point())
+	if ((pwet_reconcile_pending || pwet_unhook_pending) && pwet_at_safe_point())
 		pwet_reconcile();
 }
 
@@ -1337,6 +2516,24 @@ pwet_in_postmaster_reload(void)
 {
 	return IsPostmasterEnvironment && !IsUnderPostmaster &&
 		!process_shared_preload_libraries_in_progress;
+}
+
+/*
+ * GUC check hook for trace_ring_size: the ring's record count must be a power
+ * of two for the writer's mask indexing.  A record is 32 bytes, so the size
+ * in KB is a power of two exactly when the record count is.
+ */
+static bool
+pwet_check_trace_ring_size(int *newval, void **extra, GucSource source)
+{
+	int			v = *newval;
+
+	if (v <= 0 || (v & (v - 1)) != 0)
+	{
+		GUC_check_errdetail("pg_wait_event_tracing.trace_ring_size must be a positive power of two.");
+		return false;
+	}
+	return true;
 }
 
 /*
@@ -1354,9 +2551,11 @@ pwet_assign_capture(int newval, void *extra)
 	pwet_wanted = newval;
 	pwet_forced_off = false;
 
+	/* only the LEVEL bits of the shadow tag change here; reconcile does the rest */
 	if (pwet_registered)
-		pwet_set_tag(newval == PWET_CAPTURE_OFF ?
-					 PWET_LEVEL_OFF : PWET_LEVEL_STATS);
+		pwet_set_tag(newval == PWET_CAPTURE_OFF ? PWET_LEVEL_OFF :
+					 newval == PWET_CAPTURE_TRACE ? PWET_LEVEL_TRACE :
+					 PWET_LEVEL_STATS);
 
 	if (pwet_at_safe_point())
 	{
@@ -1465,6 +2664,14 @@ pwet_assign_capture(int newval, void *extra)
 static void
 pwet_xact_callback(XactEvent event, void *arg)
 {
+	/*
+	 * At exit nothing is queued and no ring is touched: without the custom
+	 * kind pwet_exit() runs before the exit-time abort, and what that abort
+	 * would queue has nowhere to go.
+	 */
+	if (pwet_exiting)
+		return;
+
 	switch (event)
 	{
 		case XACT_EVENT_PRE_COMMIT:
@@ -1486,6 +2693,19 @@ pwet_xact_callback(XactEvent event, void *arg)
 			{
 				pgstat_set_wait_event_drain_interval(WAIT_EVENT_DRAIN_INTERVAL_NS);
 				pwet_drain_interval_armed = false;
+			}
+			/* the markers below are written for the parallel events too */
+			pg_fallthrough;
+		case XACT_EVENT_PARALLEL_COMMIT:
+		case XACT_EVENT_PARALLEL_ABORT:
+			if (pwet_tracing() && pwet_queue != NULL)
+			{
+				bool		commit = (event == XACT_EVENT_COMMIT ||
+									  event == XACT_EVENT_PREPARE ||
+									  event == XACT_EVENT_PARALLEL_COMMIT);
+
+				pwet_marker_txn(commit ? PWET_TRACE_TXN_COMMIT :
+								PWET_TRACE_TXN_ABORT);
 			}
 			break;
 
@@ -1518,6 +2738,21 @@ pwet_exit(int code, Datum arg)
 		pgstat_unregister_wait_event_consumer(pwet_drain_cb, NULL);
 		pwet_registered = false;
 	}
+
+	/*
+	 * The markers still queued follow whatever the unregistration (or core's
+	 * final drain before it) delivered, so they can be written now.  With no
+	 * ring (never attached, or reconcile has not run since the level
+	 * changed) they are dropped and counted: nothing is attached here.  The
+	 * ring then becomes post-mortem data.
+	 */
+	if (pwet_queue != NULL)
+	{
+		pwet_flush_markers();
+		pwet_publish_counters();
+	}
+	if (pwet_my_ring != NULL)
+		pwet_orphan_ring();
 
 	/* from here on the identity is gone before the payload is touched */
 	pwet_identity_clear();
@@ -1596,9 +2831,7 @@ pwet_sync_self(void)
 {
 	pwet_reconcile_if_pending();
 
-	if (pwet_registered && wait_event_report_state.buf != NULL &&
-		!pwet_in_callback)
-		pgstat_drain_wait_events();
+	pwet_drain_and_flush();
 
 	pwet_apply_pending_reset();
 	pwet_reconcile_if_pending();
@@ -1956,6 +3189,318 @@ pg_stat_get_wait_event_timing_overflow(PG_FUNCTION_ARGS)
 }
 
 /* ----------------------------------------------------------------------
+ * SQL: trace readers
+ * ----------------------------------------------------------------------
+ */
+
+/* Decoded, SRF-shaped view of one trace record */
+typedef struct PwetTraceRowFields
+{
+	const char *event_type;
+	const char *event_name;
+	double		duration_us;
+	int64		query_id;
+	int32		depth;
+} PwetTraceRowFields;
+
+/*
+ * Decode a record into the SRF's row shape.  False if nothing should be
+ * emitted (a type this build does not know, or a wait event without a name).
+ */
+static bool
+pwet_decode_trace_record(const PwetTraceCopy *rec, PwetTraceRowFields *out)
+{
+	const char *marker_name = NULL;
+
+	out->duration_us = 0;
+	out->query_id = 0;
+	out->depth = 0;
+
+	switch (rec->record_type)
+	{
+		case PWET_TRACE_WAIT:
+			if ((uint32) rec->a == 0)
+				return false;
+			out->event_type = pgstat_get_wait_event_type((uint32) rec->a);
+			out->event_name = pgstat_get_wait_event((uint32) rec->a);
+			out->duration_us = (double) rec->b / 1000.0;
+			return out->event_type != NULL && out->event_name != NULL;
+		case PWET_TRACE_QUERY_START:
+			marker_name = "QueryStart";
+			break;
+		case PWET_TRACE_EXEC_START:
+			marker_name = "ExecStart";
+			break;
+		case PWET_TRACE_EXEC_END:
+			marker_name = "ExecEnd";
+			break;
+		case PWET_TRACE_UTILITY_START:
+			marker_name = "UtilityStart";
+			break;
+		case PWET_TRACE_UTILITY_END:
+			marker_name = "UtilityEnd";
+			break;
+		case PWET_TRACE_TXN_COMMIT:
+			out->event_type = "Query";
+			out->event_name = "TxnCommit";
+			out->depth = (int32) rec->b;
+			return true;
+		case PWET_TRACE_TXN_ABORT:
+			out->event_type = "Query";
+			out->event_name = "TxnAbort";
+			out->depth = (int32) rec->b;
+			return true;
+		case PWET_TRACE_IDLE:
+			out->event_type = "Query";
+			out->event_name = "Idle";
+			return true;
+		case PWET_TRACE_IDLE_IN_XACT:
+			out->event_type = "Query";
+			out->event_name = "IdleInTransaction";
+			return true;
+		case PWET_TRACE_DROPPED:
+			/* waits core dropped: query_id carries their number */
+			out->event_type = "Dropped";
+			out->event_name = "Dropped";
+			out->query_id = rec->a;
+			out->duration_us = (double) rec->b / 1000.0;
+			return true;
+		default:
+			return false;
+	}
+
+	out->event_type = "Query";
+	out->event_name = marker_name;
+	out->query_id = rec->a;
+	out->depth = (int32) rec->b;
+	return true;
+}
+
+/* Own-session row shape: no owner_pid column (it is always MyProcPid). */
+static void
+pwet_emit_trace_row(ReturnSetInfo *rsinfo, uint64 ring_index,
+					const PwetTraceCopy *rec)
+{
+	PwetTraceRowFields f;
+	Datum		values[7];
+	bool		nulls[7] = {0};
+
+	if (!pwet_decode_trace_record(rec, &f))
+		return;
+
+	values[0] = Int64GetDatum((int64) ring_index);
+	values[1] = Int64GetDatum(rec->timestamp_ns);
+	values[2] = CStringGetTextDatum(f.event_type);
+	values[3] = CStringGetTextDatum(f.event_name);
+	values[4] = Float8GetDatum(f.duration_us);
+	values[5] = Int64GetDatum(f.query_id);
+	values[6] = Int32GetDatum(f.depth);
+
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
+/* Cross-backend row shape: leads with the pid of the ring's producer. */
+static void
+pwet_emit_trace_row_for_procnumber(ReturnSetInfo *rsinfo, int owner_pid,
+								   uint64 ring_index, const PwetTraceCopy *rec)
+{
+	PwetTraceRowFields f;
+	Datum		values[8];
+	bool		nulls[8] = {0};
+
+	if (!pwet_decode_trace_record(rec, &f))
+		return;
+
+	values[0] = Int32GetDatum(owner_pid);
+	values[1] = Int64GetDatum((int64) ring_index);
+	values[2] = Int64GetDatum(rec->timestamp_ns);
+	values[3] = CStringGetTextDatum(f.event_type);
+	values[4] = CStringGetTextDatum(f.event_name);
+	values[5] = Float8GetDatum(f.duration_us);
+	values[6] = Int64GetDatum(f.query_id);
+	values[7] = Int32GetDatum(f.depth);
+
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
+/*
+ * pg_get_backend_wait_event_trace(): the calling session's own ring.  The
+ * session is the ring's only writer; it first delivers what it has buffered
+ * and writes the markers behind it.
+ */
+Datum
+pg_get_backend_wait_event_trace(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	uint64		write_pos;
+	uint64		read_start;
+	uint64		ring_size;
+	uint64		i;
+
+	InitMaterializedSRF(fcinfo, 0);
+
+	pwet_sync_self();
+	if (pwet_my_ring == NULL)
+		PG_RETURN_VOID();
+
+	write_pos = pg_atomic_read_u64(&pwet_my_ring->write_pos);
+	if (write_pos == 0)
+		PG_RETURN_VOID();
+
+	ring_size = (uint64) pwet_my_ring->ring_mask + 1;
+	read_start = write_pos > ring_size ? write_pos - ring_size : 0;
+
+	for (i = read_start; i < write_pos; i++)
+	{
+		PwetTraceCopy copy;
+
+		if (pwet_ring_read(pwet_my_ring, i, &copy))
+			pwet_emit_trace_row(rsinfo, i, &copy);
+	}
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * Snapshot procnumber's ring and emit it.  The worst-case buffers are
+ * allocated before the lock; the lock (shared) keeps the ring's identity and
+ * address stable for the walk, and is released before any row is emitted,
+ * because a large result can spill to disk.  Active and orphaned rings are
+ * read alike: for an active one the owner is appending and the position
+ * encoded seq check catches torn reads, for an orphan it is a pass-through.
+ */
+static void
+pwet_emit_ring(int procnumber, ReturnSetInfo *rsinfo)
+{
+	PwetSlot   *slot = &pwet_ctl[procnumber];
+	PwetTraceState *ts;
+	uint64		write_pos;
+	uint64		read_start;
+	uint64		ring_size;
+	uint64		i;
+	PwetTraceCopy *valid_records;
+	uint64	   *valid_indexes;
+	uint64		valid_count = 0;
+	int			owner_pid;
+
+	valid_records = palloc(sizeof(PwetTraceCopy) * pwet_ring_records());
+	valid_indexes = palloc(sizeof(uint64) * pwet_ring_records());
+
+	LWLockAcquire(pwet_lock, LW_SHARED);
+
+	if (slot->trace_state == PWET_TRACE_FREE ||
+		!DsaPointerIsValid(slot->trace_ptr))
+	{
+		LWLockRelease(pwet_lock);
+		pfree(valid_records);
+		pfree(valid_indexes);
+		return;
+	}
+
+	ts = dsa_get_address(pwet_trace_dsa, slot->trace_ptr);
+	owner_pid = slot->trace_owner_pid;
+
+	write_pos = pg_atomic_read_u64(&ts->write_pos);
+	ring_size = (uint64) ts->ring_mask + 1;
+	read_start = write_pos > ring_size ? write_pos - ring_size : 0;
+
+	for (i = read_start; i < write_pos; i++)
+	{
+		if (pwet_ring_read(ts, i, &valid_records[valid_count]))
+			valid_indexes[valid_count++] = i;
+	}
+
+	LWLockRelease(pwet_lock);
+
+	for (i = 0; i < valid_count; i++)
+		pwet_emit_trace_row_for_procnumber(rsinfo, owner_pid,
+										   valid_indexes[i], &valid_records[i]);
+
+	pfree(valid_records);
+	pfree(valid_indexes);
+}
+
+/*
+ * pg_get_wait_event_trace(procnumber): the ring of whichever process holds
+ * or last held the ProcNumber.  The calling session's own ring is synced
+ * first, so a session always sees its own completed waits.
+ */
+Datum
+pg_get_wait_event_trace(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	int32		procnumber = PG_GETARG_INT32(0);
+
+	InitMaterializedSRF(fcinfo, 0);
+
+	if (procnumber < 0 || procnumber >= PWET_NUM_SLOTS)
+		PG_RETURN_VOID();
+
+	if (procnumber == MyProcNumber)
+		pwet_sync_self();
+
+	/* unlocked shortcut for a free slot */
+	if (pwet_ctl[procnumber].trace_state == PWET_TRACE_FREE)
+		PG_RETURN_VOID();
+
+	if (!pwet_ensure_trace_dsa())
+		PG_RETURN_VOID();
+
+	pwet_emit_ring(procnumber, rsinfo);
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * pg_stat_clear_orphaned_wait_event_rings(): free every ring whose owner has
+ * exited.  Superuser only: it can disrupt any concurrent reader of an
+ * orphan.  One slot per lock acquisition, so a long sweep never holds the
+ * lock for more than one slot's work.
+ */
+Datum
+pg_stat_clear_orphaned_wait_event_rings(PG_FUNCTION_ARGS)
+{
+	int64		freed = 0;
+	int			i;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("permission denied to clear orphaned wait event trace rings"),
+				 errdetail("Only roles with the %s attribute may free orphaned trace rings.",
+						   "SUPERUSER")));
+
+	if (!pwet_ensure_trace_dsa())
+		PG_RETURN_INT64(0);
+
+	for (i = 0; i < PWET_NUM_SLOTS; i++)
+	{
+		PwetSlot   *slot = &pwet_ctl[i];
+
+		CHECK_FOR_INTERRUPTS();
+
+		if (slot->trace_state != PWET_TRACE_ORPHANED)
+			continue;
+
+		LWLockAcquire(pwet_lock, LW_EXCLUSIVE);
+		if (slot->trace_state == PWET_TRACE_ORPHANED &&
+			DsaPointerIsValid(slot->trace_ptr))
+		{
+			dsa_free(pwet_trace_dsa, slot->trace_ptr);
+			slot->trace_ptr = InvalidDsaPointer;
+			slot->trace_state = PWET_TRACE_FREE;
+			slot->trace_owner_pid = 0;
+			slot->trace_owner_start = 0;
+			pg_atomic_fetch_add_u32(&slot->generation, 1);
+			freed++;
+		}
+		LWLockRelease(pwet_lock);
+	}
+
+	PG_RETURN_INT64(freed);
+}
+
+/* ----------------------------------------------------------------------
  * SQL: reset
  * ----------------------------------------------------------------------
  */
@@ -2189,6 +3734,7 @@ pg_wait_event_tracing_get_processes(PG_FUNCTION_ARGS)
 			drains = pwet_n_drains;
 			records = pwet_n_records;
 			dropped = pwet_n_dropped_waits;
+			markers_dropped = pwet_n_markers_dropped;
 		}
 		else if (pwet_identity_matches(slot, beentry))
 		{
@@ -2259,7 +3805,7 @@ static const uint32 pwet_bench_classes[] = {PG_WAIT_IPC, PG_WAIT_IO,
 PG_WAIT_CLIENT, PG_WAIT_TIMEOUT, PG_WAIT_ACTIVITY};
 
 static void
-pwet_bench_fill_fixed(WaitEventRecord *recs, int n)
+pwet_bench_fill_fixed(WaitEventRecord *recs, int n, uint32 tag)
 {
 	for (int i = 0; i < n; i++)
 	{
@@ -2270,14 +3816,15 @@ pwet_bench_fill_fixed(WaitEventRecord *recs, int n)
 		else
 			recs[i].wait_event_info =
 				pwet_bench_classes[i % lengthof(pwet_bench_classes)] | (uint32) ev;
-		recs[i].context = PWET_TAG(PWET_LEVEL_STATS);
+		recs[i].context = tag;
 		recs[i].duration_ns = INT64CONST(1) << (7 + (i * 7) % 18);
 		recs[i].end_ns = i;
 	}
 }
 
 static void
-pwet_bench_fill_random(WaitEventRecord *recs, int n, pg_prng_state *prng)
+pwet_bench_fill_random(WaitEventRecord *recs, int n, pg_prng_state *prng,
+					   uint32 tag)
 {
 	for (int i = 0; i < n; i++)
 	{
@@ -2298,7 +3845,7 @@ pwet_bench_fill_random(WaitEventRecord *recs, int n, pg_prng_state *prng)
 			recs[i].wait_event_info = cls |
 				(uint32) pg_prng_uint64_range(prng, 0, Max(nev, 1) - 1);
 		}
-		recs[i].context = PWET_TAG(PWET_LEVEL_STATS);
+		recs[i].context = tag;
 		recs[i].duration_ns = (INT64CONST(1) << e) |
 			(int64) pg_prng_uint64_range(prng, 0, (INT64CONST(1) << e) - 1);
 		recs[i].end_ns = i;
@@ -2323,8 +3870,8 @@ pwet_bench_time(WaitEventRecord *recs, int nbatch, int n, int k)
 	return (double) INSTR_TIME_GET_NANOSEC(t1) / ((double) n * (double) k);
 }
 
-Datum
-pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
+static Datum
+pwet_bench_common(PG_FUNCTION_ARGS, bool trace)
 {
 	int			n = PG_GETARG_INT32(0);
 	int			k = PG_ARGISNULL(1) ? 200 : PG_GETARG_INT32(1);
@@ -2332,6 +3879,12 @@ pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 	WaitEventRecord *random_recs;
 	PwetStats  *priv;
 	PwetStats  *saved_stats = pwet_my_stats;
+	PwetTraceState *saved_ring = pwet_my_ring;
+	PwetQueuedMarker *saved_queue = pwet_queue;
+	int			saved_qhead = pwet_queue_head;
+	int			saved_qcount = pwet_queue_count;
+	PwetTraceState *priv_ring = NULL;
+	uint32		tag = PWET_TAG(trace ? PWET_LEVEL_TRACE : PWET_LEVEL_STATS);
 	bool		saved_identity = pwet_identity_set;
 	bool		saved_forced = pwet_forced_off;
 	int			saved_level = pwet_level;
@@ -2361,24 +3914,35 @@ pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 				 errmsg("pg_wait_event_tracing is not loaded")));
 
 	fixed = palloc(mul_size(n, sizeof(WaitEventRecord)));
-	pwet_bench_fill_fixed(fixed, n);
+	pwet_bench_fill_fixed(fixed, n, tag);
 
 	random_recs = palloc(mul_size(mul_size(n, PWET_BENCH_BATCHES),
 								  sizeof(WaitEventRecord)));
 	pg_prng_seed(&prng, UINT64CONST(0x5EED5EED));
 	for (int b = 0; b < PWET_BENCH_BATCHES; b++)
-		pwet_bench_fill_random(random_recs + (size_t) b * n, n, &prng);
+		pwet_bench_fill_random(random_recs + (size_t) b * n, n, &prng, tag);
 
 	priv = palloc0(pwet_stats_payload_size(pwet_max_tranches));
 	pg_atomic_init_u32(&priv->struct_seq, 0);
 	pwet_stats_reinit(priv, pwet_max_tranches);
 
+	if (trace)
+	{
+		/* a private ring (wrapping, as a busy one does) and an empty queue */
+		priv_ring = palloc0(add_size(offsetof(PwetTraceState, records),
+									 mul_size(4096, sizeof(PwetTraceRecord))));
+		pg_atomic_init_u64(&priv_ring->write_pos, 0);
+		priv_ring->ring_mask = 4095;
+	}
+
 	PG_TRY();
 	{
 		pwet_my_stats = priv;
+		pwet_my_ring = priv_ring;
+		pwet_queue_count = 0;
 		pwet_identity_set = false;	/* do not publish the benchmark's counters */
 		pwet_forced_off = false;
-		pwet_level = PWET_CAPTURE_STATS;
+		pwet_level = trace ? PWET_CAPTURE_TRACE : PWET_CAPTURE_STATS;
 		pwet_last_reset_generation = pg_atomic_read_u32(&pwet_ctl[MyProcNumber].reset_generation);
 
 		fixed_ns = pwet_bench_time(fixed, 1, n, k);
@@ -2387,6 +3951,10 @@ pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 	PG_FINALLY();
 	{
 		pwet_my_stats = saved_stats;
+		pwet_my_ring = saved_ring;
+		pwet_queue = saved_queue;
+		pwet_queue_head = saved_qhead;
+		pwet_queue_count = saved_qcount;
 		pwet_identity_set = saved_identity;
 		pwet_forced_off = saved_forced;
 		pwet_level = saved_level;
@@ -2399,6 +3967,8 @@ pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 	PG_END_TRY();
 
 	pfree(priv);
+	if (priv_ring != NULL)
+		pfree(priv_ring);
 	pfree(fixed);
 	pfree(random_recs);
 
@@ -2406,6 +3976,13 @@ pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 	values[1] = Float8GetDatum(random_ns);
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
+
+Datum
+pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
+{
+	return pwet_bench_common(fcinfo, false);
+}
+
 
 /* ----------------------------------------------------------------------
  * Module initialization
@@ -2448,8 +4025,7 @@ _PG_init(void)
 							NULL);
 
 	/*
-	 * Declared now, used by the trace level: the capacity of the local wait
-	 * event buffer of a tracing process.
+	 * The capacity of the local wait event buffer of a tracing process.
 	 */
 	DefineCustomIntVariable("pg_wait_event_tracing.trace_buffer_records",
 							"Records in the local wait event buffer at the trace level.",
@@ -2461,6 +4037,18 @@ _PG_init(void)
 							PGC_SIGHUP,
 							GUC_NOT_IN_SAMPLE,
 							NULL,
+							NULL,
+							NULL);
+	DefineCustomIntVariable("pg_wait_event_tracing.trace_ring_size",
+							"Per-backend trace ring size.",
+							NULL,
+							&pwet_trace_ring_size,
+							4096,
+							8,
+							32768,
+							PGC_POSTMASTER,
+							GUC_UNIT_KB | GUC_NOT_IN_SAMPLE,
+							pwet_check_trace_ring_size,
 							NULL,
 							NULL);
 	DefineCustomBoolVariable("pg_wait_event_tracing.drain_at_idle",

@@ -4,7 +4,8 @@
 #
 # The state of the calling session is read from the process view, which
 # reports its live state: level, whether the consumer is registered,
-# whether a local wait event buffer exists, installed hooks (none yet) and
+# whether a local wait event buffer exists, the bitmask of installed hooks (127 at
+# trace, 0 at stats and off) and
 # whether a capture change is waiting for a safe point and whether the
 # transaction callback is registered (always false after an off).  The server
 # starts with capture off, so the module has no custom statistics kind here.
@@ -52,7 +53,7 @@ my $STATE = q(SELECT level || ' ' || registered || ' ' || timing_enabled
 	FROM pg_wait_event_tracing_processes WHERE pid = pg_backend_pid());
 my $OFF = 'off false false 0 false false false';
 my $STATS = 'stats true true 0 false false true';
-my $TRACE = 'trace true true 0 false false true';
+my $TRACE = 'trace true true 127 false false true';
 
 sub state { return $S->query_safe($STATE); }
 
@@ -61,9 +62,9 @@ is(state(), $OFF, 'a fresh session is off');
 $S->query_safe('SET pg_wait_event_tracing.capture = stats');
 is(state(), $STATS, 'SET stats registers and enables timing at once');
 $S->query_safe('SET pg_wait_event_tracing.capture = trace');
-is(state(), $TRACE, 'SET trace (behaves as stats for now) is shown as trace');
+is(state(), $TRACE, 'SET trace registers, enables timing and installs the seven statement hooks');
 $S->query_safe('SET pg_wait_event_tracing.capture = stats');
-is(state(), $STATS, 'trace to stats keeps the registration');
+is(state(), $STATS, 'trace to stats keeps the registration and removes the hooks');
 $S->query_safe('SET pg_wait_event_tracing.capture = off');
 is(state(), $OFF, 'SET off unregisters and disables timing');
 $S->query_safe('SET pg_wait_event_tracing.capture = off');
@@ -124,7 +125,7 @@ is(state(), $OFF, '...and completes at the end of the next statement');
 # SET LOCAL then COMMIT: same.
 is($S->query_safe(
 	"BEGIN; SET LOCAL pg_wait_event_tracing.capture = trace; $STATE; COMMIT; $STATE;"),
-	"$TRACE\ntrace true true 0 true false true",
+	"$TRACE\ntrace true true 127 true false true",
 	'SET LOCAL trace takes effect at once; after COMMIT the change to off is pending'
 );
 is(state(), $OFF, '...and completes at the end of the next statement');
@@ -227,7 +228,7 @@ $node->reload;
 # must already be in the new state.
 my $NEWSTATE = q(SELECT current_setting('pg_wait_event_tracing.capture')
 	|| ' ' || level || ' ' || registered || ' ' || timing_enabled
-	|| ' ' || pending || ' ' || xact_callback
+	|| ' ' || pending || ' ' || xact_callback || ' ' || hooks
 	FROM pg_wait_event_tracing_processes WHERE pid = pg_backend_pid());
 sub first_connection_seeing
 {
@@ -243,16 +244,24 @@ sub first_connection_seeing
 }
 $node->safe_psql('postgres',
 	"ALTER SYSTEM SET pg_wait_event_tracing.capture = 'stats'; SELECT pg_reload_conf();");
-is(first_connection_seeing('stats'), 'stats stats true true false true',
+is(first_connection_seeing('stats'), 'stats stats true true false true 0',
 	'a new connection after a reload to stats is capturing before its first statement');
 is($node->safe_psql('postgres',
 		"SELECT pg_sleep(0.01) \\gset\n"
 		  . "SELECT sum(calls) >= 1 FROM pg_stat_get_wait_event_timing(pg_backend_pid())"
 		  . " WHERE wait_event = 'PgSleep'"),
 	't', '...and records its waits');
+
+# The same at trace: the hooks are installed by the start-up reconcile of the
+# new process, not by anything in the postmaster (a hook set there would be
+# inherited by every child as a per-statement cost at off).
+$node->safe_psql('postgres',
+	"ALTER SYSTEM SET pg_wait_event_tracing.capture = 'trace'; SELECT pg_reload_conf();");
+is(first_connection_seeing('trace'), 'trace trace true true false true 127',
+	'a new connection after a reload to trace has all seven hooks before its first statement');
 $node->safe_psql('postgres',
 	"ALTER SYSTEM SET pg_wait_event_tracing.capture = 'off'; SELECT pg_reload_conf();");
-is(first_connection_seeing('off'), 'off off false false false false',
+is(first_connection_seeing('off'), 'off off false false false false 0',
 	'a new connection after the reload back to off has nothing registered, no callback');
 $node->safe_psql('postgres', 'ALTER SYSTEM RESET pg_wait_event_tracing.capture');
 $node->reload;
@@ -285,8 +294,39 @@ is($S->query_safe(
 		  WHERE wait_event = 'TestWaitTotals')),
 	'7', 'seven emitted waits are seven calls of their event');
 
-# trace_buffer_records: declared now, used by the trace level; the range is
-# enforced.
+# Trace episodes.  Records of waits that started at stats are accounted as
+# stats and never reach the ring, even when they are drained after the switch;
+# trace to stats releases the ring; the queue of markers is gone with it, and
+# markers_dropped stays 0 in the ordinary case.
+my $PROC = q(SELECT procnumber FROM pg_wait_event_tracing_processes
+	WHERE pid = pg_backend_pid());
+$S->query_safe('SET pg_wait_event_tracing.capture = stats');
+$S->query_safe('SELECT test_wait_totals_emit(5)');
+$S->query_safe('SET pg_wait_event_tracing.capture = trace');
+$S->query_safe('SELECT test_wait_totals_emit(2)');
+my $proc = $S->query_safe($PROC);
+is($S->query_safe(
+		qq(SELECT count(*) FROM pg_get_wait_event_trace($proc)
+		  WHERE wait_event = 'TestWaitTotals')),
+	'2', 'only the waits that started at trace are in the ring');
+is($S->query_safe(
+		q(SELECT calls FROM pg_stat_get_wait_event_timing(pg_backend_pid())
+		  WHERE wait_event = 'TestWaitTotals')),
+	'14', '...while the statistics have all fourteen (7 emitted earlier, 5, 2)');
+$S->query_safe('SET pg_wait_event_tracing.capture = stats');
+is($S->query_safe(qq(SELECT count(*) FROM pg_get_wait_event_trace($proc))),
+	'0', 'trace to stats releases the ring');
+$S->query_safe('SET pg_wait_event_tracing.capture = trace');
+$S->query_safe('SELECT test_wait_totals_emit(1)');
+is($S->query_safe(
+		qq(SELECT count(*) FROM pg_get_wait_event_trace($proc)
+		  WHERE wait_event = 'TestWaitTotals')),
+	'1', 'a new trace episode starts with a new ring');
+is($S->query_safe(q(SELECT markers_dropped FROM pg_wait_event_tracing_processes
+	WHERE pid = pg_backend_pid())), '0', 'no marker was dropped');
+$S->query_safe('SET pg_wait_event_tracing.capture = off');
+
+# trace_buffer_records: the capacity at trace; the range is enforced.
 is($node->safe_psql('postgres', 'SHOW pg_wait_event_tracing.trace_buffer_records'),
 	'2048', 'trace_buffer_records defaults to the core capacity');
 my ($ret, $stdout, $stderr) = $node->psql('postgres',

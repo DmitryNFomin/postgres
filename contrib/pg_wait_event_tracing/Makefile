@@ -9,7 +9,7 @@ EXTENSION = pg_wait_event_tracing
 DATA = pg_wait_event_tracing--1.0.sql
 PGFILEDESC = "pg_wait_event_tracing - statistics and trace collection for wait events"
 
-REGRESS = pg_wait_event_tracing
+REGRESS = pg_wait_event_tracing pg_wait_event_tracing_trace
 REGRESS_OPTS = --temp-config $(top_srcdir)/contrib/pg_wait_event_tracing/pg_wait_event_tracing.conf
 
 # The tests need the module preloaded, which typical installcheck users
@@ -18,7 +18,7 @@ NO_INSTALLCHECK = 1
 
 TAP_TESTS = 1
 EXTRA_INSTALL = src/test/modules/injection_points src/test/modules/test_wait_totals \
-	src/test/modules/test_wait_timing
+	src/test/modules/test_wait_timing contrib/auto_explain
 export enable_injection_points
 
 ifdef USE_PGXS
