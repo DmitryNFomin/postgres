@@ -21,26 +21,69 @@
  * interleaving of SET, SET LOCAL, commit, abort and reload converges.  It
  * runs
  *
- *   - at process start, from the init_backend_cb of a custom cumulative
- *     statistics kind (the only per-process start hook a preloaded library
- *     can reach in every process type, auxiliary ones included);
+ *   - at process start, when capture is configured at server start, from the
+ *     init_backend_cb of a custom cumulative statistics kind (the only
+ *     per-process start hook a preloaded library can reach in every process
+ *     type, auxiliary ones included);
  *   - from the assign hook of pg_wait_event_tracing.capture, when the process
  *     is at a point where draining and allocating is allowed;
  *   - when a change that arrived at a point where it could not run (the
  *     assign hook under held interrupts, e.g. a SET LOCAL reverting during
- *     commit) is completed: at XACT_EVENT_PRE_COMMIT/PRE_PREPARE, in the
- *     module's SQL functions, or at process exit.
+ *     commit, or a process forked after the postmaster's setting changed) is
+ *     completed: at XACT_EVENT_PRE_COMMIT/PRE_PREPARE, in the module's SQL
+ *     functions, or at process exit.
  *
- * The drain callback never registers, unregisters, enables or disables
+ * Reconcile also attaches the process's statistics payload (the DSA
+ * allocation), so an attach failure is handled where errors are handled: it
+ * turns capture off synchronously in the process, in every process type.  The
+ * drain callback is throw-free: it only accounts a batch into an attached
+ * payload and drops the batch if there is none (before the attach, or at
+ * process exit).  It never registers, unregisters, enables or disables
  * anything.  A change that is still pending is harmless for the data: the
  * assign hook sets the level in the context tag copied into each record at
  * wait start, and the callback accounts a record by its own level (records
  * of waits that started after an "off" carry level 0 and are skipped).
  *
- * With capture = off the module registers nothing, never enables timing,
- * installs no hook and touches no shared memory (R0): the cost for a process
- * is one exit callback slot and a few static flags.  A process that enables
- * capture and later switches it off is brought back to exactly that state.
+ * Error recovery.  Reconcile and its force-off fallback catch errors at
+ * points that are not transaction boundaries.  Every entry point runs with
+ * InterruptHoldoffCount == 0 (pwet_at_safe_point(), or process start), and
+ * whoever holds an LWLock has interrupts held, so the caller holds no LWLock
+ * and the catch may release all of them (the DSM registry, the DSA area and
+ * pwet_lock can be held when the error is raised) before it puts back the
+ * hold-off counters that ereport(ERROR) reset.
+ *
+ * Cost with capture = off (R0).  The custom statistics kind is registered
+ * only if capture is configured on when the library is loaded, so a server
+ * started with capture = off has no custom kind and the statistics flush and
+ * snapshot code paths are untouched.  Per process the module then does
+ * nothing at all at start; when the setting is changed at run time the
+ * postmaster registers one transaction callback so that processes forked
+ * afterwards complete the change, and removes it again when the setting goes
+ * back to off.  Nothing runs per statement, per transaction, per wait, per
+ * statistics flush or per snapshot.  The one-time work of the library load
+ * is sizing the event index, the shared memory request and the GUCs.  A
+ * process that enables capture and later switches it off is brought back to
+ * exactly that state (the exit callback stays registered and does nothing).
+ *
+ * Processes forked after a run-time switch from off to on (the kind does not
+ * exist then, so there is no start hook): a backend completes the pending
+ * change in the commit of its start-up transaction, through the transaction
+ * callback it inherited from the postmaster.  An auxiliary or other process
+ * without transactions that is started after the switch (a restart after a
+ * crash, an I/O worker launched later) starts without capturing and picks the
+ * setting up at the next change of the setting.  Under EXEC_BACKEND no
+ * callback is inherited and a new backend picks the change up at its first
+ * transaction that sets the level or calls one of the module's functions.
+ *
+ * Coexistence edge.  The module disables core's timing only if it enabled it
+ * and a buffer still exists.  If another consumer disables and later enables
+ * timing again while this module is registered, the module cannot tell the
+ * buffer apart from its own and its "off" disables the other consumer's
+ * timing.
+ *
+ * The counters of a payload are plain int64 values read without atomics by
+ * other sessions: approximate within a row, and on a 32-bit platform a read
+ * can be torn when a counter crosses 2^32.
  *
  * Capture level "trace" is accepted, shown as such in the process view, and
  * behaves like "stats" in this version.
@@ -54,9 +97,11 @@
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "access/xact.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_type_d.h"
+#include "common/pg_prng.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
@@ -156,6 +201,7 @@ PGDLLEXPORT void _PG_init(void);
 #define PWET_PUB_TIMING			0x02
 #define PWET_PUB_FAILED			0x04
 #define PWET_PUB_PENDING		0x08
+#define PWET_PUB_XACT			0x10
 #define PWET_PUB_LEVEL_SHIFT	8
 #define PWET_PUB_HOOKS_SHIFT	16
 
@@ -200,9 +246,9 @@ typedef struct PwetStats
 {
 	/*
 	 * Structural sequence counter: odd while the owner is inserting a
-	 * tranche, clearing the table or (re)initializing the whole payload,
-	 * even otherwise.  Ordinary counter updates never touch it.  A reader
-	 * copying the payload validates the copy against the SHARED value; see
+	 * tranche, clearing the table or (re)initializing the whole payload, even
+	 * otherwise.  Ordinary counter updates never touch it.  A reader copying
+	 * the payload validates the copy against the SHARED value; see
 	 * pwet_copy_stable().  Kept outside the "body" below so a payload
 	 * reinitialization never rewinds it.
 	 */
@@ -234,7 +280,7 @@ typedef struct PwetStats
 typedef struct PwetSlot
 {
 	dsa_pointer stats_ptr;		/* InvalidDsaPointer when no payload */
-	pg_atomic_uint32 owner_pid;	/* 0 when unowned */
+	pg_atomic_uint32 owner_pid; /* 0 when unowned */
 	pg_atomic_uint64 owner_start;	/* MyStartTimestamp of the owner */
 	pg_atomic_uint32 generation;	/* bumped on every payload (un)attach */
 	pg_atomic_uint32 reset_generation;	/* bumped by a reset request */
@@ -284,7 +330,7 @@ static const struct config_enum_entry pwet_capture_options[] = {
 /* GUCs */
 static int	pwet_capture = PWET_CAPTURE_OFF;
 static int	pwet_max_tranches = 192;
-static int	pwet_trace_buffer_records = WAIT_EVENT_BUF_DEFAULT_CAP;	/* used by trace */
+static int	pwet_trace_buffer_records = WAIT_EVENT_BUF_DEFAULT_CAP; /* used by trace */
 static bool pwet_drain_at_idle = false;
 
 /*
@@ -311,14 +357,17 @@ static int	pwet_level = PWET_CAPTURE_OFF;	/* what reconcile realized */
 static bool pwet_registered = false;	/* our consumer is in core's registry */
 static bool pwet_we_enabled_timing = false; /* we turned core's timing on */
 static bool pwet_xact_registered = false;
-static uint32 pwet_hooks_installed = 0; /* bitmask of statement hooks; none yet */
-static PwetStats *pwet_my_stats = NULL;	/* payload attached */
+static bool pwet_enable_attempted = false;	/* enable started, not completed */
+static uint32 pwet_hooks_installed = 0; /* bitmask of statement hooks; none
+										 * yet */
+static PwetStats *pwet_my_stats = NULL; /* payload attached */
 
 static bool pwet_reconcile_pending = false;
 static bool pwet_reconcile_failed = false;
 static bool pwet_forced_off = false;	/* attach failed: stay off until a SET */
 static bool pwet_in_callback = false;
 static bool pwet_in_reconcile = false;
+static bool pwet_kind_registered = false;	/* custom stats kind registered */
 static bool pwet_backend_ready = false; /* init_backend_cb ran in this process */
 static bool pwet_exit_registered = false;
 static bool pwet_exiting = false;
@@ -510,6 +559,10 @@ pwet_lwlock_lookup(PwetStats *state, uint16 tranche_id, bool *in_bracket)
 	uint32		hash_value = (uint32) tranche_id * 2654435761U;
 	int			slot = hash_value & (hash->hash_size - 1);
 	int			i;
+
+	/* the empty-slot marker is also a valid tranche id: never admit it */
+	if (tranche_id == PWET_LWLOCK_EMPTY)
+		return NULL;
 
 	for (i = 0; i < hash->hash_size; i++)
 	{
@@ -754,6 +807,8 @@ pwet_flags_now(void)
 		flags |= PWET_PUB_FAILED;
 	if (pwet_reconcile_pending)
 		flags |= PWET_PUB_PENDING;
+	if (pwet_xact_registered)
+		flags |= PWET_PUB_XACT;
 	flags |= (uint32) pwet_level << PWET_PUB_LEVEL_SHIFT;
 	flags |= pwet_hooks_installed << PWET_PUB_HOOKS_SHIFT;
 	return flags;
@@ -782,12 +837,10 @@ pwet_publish_counters(void)
 }
 
 /*
- * Counters that ereport(ERROR) resets before it jumps to the handler.  The
- * drain callback and reconcile catch errors at points that are not
- * transaction boundaries, and the callback can run while the caller holds
- * off query cancel (an idle backend reading a command: SocketBackend() has
- * called HOLD_CANCEL_INTERRUPTS() and resumes it afterwards), so a handler
- * that carries on must put the counters back to what they were at PG_TRY.
+ * Counters that ereport(ERROR) resets before it jumps to the handler.
+ * Reconcile and the assign hook catch errors at points that are not
+ * transaction boundaries, so a handler that carries on must put the counters
+ * back to what they were at PG_TRY.
  */
 typedef struct PwetHoldoffs
 {
@@ -850,8 +903,8 @@ pwet_attach_payload(void)
 	state = dsa_get_address(pwet_stats_dsa, ptr);
 
 	/*
-	 * Not yet published: no reader can reach it before the slot update
-	 * below, so the bracket inside only leaves struct_seq even.
+	 * Not yet published: no reader can reach it before the slot update below,
+	 * so the bracket inside only leaves struct_seq even.
 	 */
 	pg_atomic_init_u32(&state->struct_seq, 0);
 	pwet_stats_reinit(state, pwet_max_tranches);
@@ -870,15 +923,17 @@ pwet_attach_payload(void)
 	pwet_my_stats = state;
 }
 
-/* Drop the payload.  The slot identity stays until process exit. */
+/* Drop the payload.  The slot identity stays until process exit.  May throw. */
 static void
 pwet_release_payload(void)
 {
 	PwetSlot   *slot;
 
-	pwet_my_stats = NULL;
 	if (pwet_ctl == NULL || !pwet_identity_set || pwet_stats_dsa == NULL)
+	{
+		pwet_my_stats = NULL;
 		return;
+	}
 
 	slot = &pwet_ctl[MyProcNumber];
 	LWLockAcquire(pwet_lock, LW_EXCLUSIVE);
@@ -889,6 +944,9 @@ pwet_release_payload(void)
 		pg_atomic_fetch_add_u32(&slot->generation, 1);
 	}
 	LWLockRelease(pwet_lock);
+
+	/* only now: a failed release leaves the payload where it is */
+	pwet_my_stats = NULL;
 }
 
 /* ----------------------------------------------------------------------
@@ -988,71 +1046,20 @@ pwet_account_batch(const WaitEventRecord *records, int nrecords,
 }
 
 /*
- * Once per process: attach the payload.  An error is caught here, logged
- * once, and turns the process off through a pending reconcile; the callback
- * must not throw, because it can run in the startup process, where an ERROR
- * would end recovery.  pwet_lock is released if held: this is not a
- * transaction abort, so LWLockReleaseAll() does not run.
+ * The drain callback.  Throw-free: the payload is attached by reconcile, so
+ * this only accounts the batch.  With no payload (not attached yet, released,
+ * or the process is exiting) the batch is dropped.
  */
-static void
-pwet_callback_prologue(void)
-{
-	MemoryContext oldcxt = CurrentMemoryContext;
-	PwetHoldoffs holdoffs;
-
-	pwet_save_holdoffs(&holdoffs);
-
-	PG_TRY();
-	{
-		pwet_attach_payload();
-	}
-	PG_CATCH();
-	{
-		ErrorData  *edata;
-
-		pwet_restore_holdoffs(&holdoffs);
-		MemoryContextSwitchTo(oldcxt);
-		if (LWLockHeldByMe(pwet_lock))
-			LWLockRelease(pwet_lock);
-		if (DsaPointerIsValid(pwet_attaching_ptr) && pwet_stats_dsa != NULL)
-			dsa_free(pwet_stats_dsa, pwet_attaching_ptr);
-		pwet_attaching_ptr = InvalidDsaPointer;
-		pwet_my_stats = NULL;
-
-		edata = CopyErrorData();
-		FlushErrorState();
-		ereport(LOG,
-				(errmsg("pg_wait_event_tracing: could not attach statistics storage, capture is turned off in this process: %s",
-						edata->message)));
-		FreeErrorData(edata);
-
-		pwet_forced_off = true;
-		pwet_reconcile_failed = true;
-		pwet_reconcile_pending = true;
-		pwet_publish_flags();
-	}
-	PG_END_TRY();
-}
-
 static void
 pwet_drain_cb(const WaitEventRecord *records, int nrecords,
 			  uint64 dropped_count, uint64 dropped_ns, void *arg)
 {
-	pwet_in_callback = true;
-	PG_TRY();
-	{
-		if (unlikely(pwet_my_stats == NULL) && !pwet_forced_off)
-			pwet_callback_prologue();
+	if (unlikely(pwet_my_stats == NULL))
+		return;
 
-		/* with the payload missing (attach failed) the batch is dropped */
-		if (likely(pwet_my_stats != NULL))
-			pwet_account_batch(records, nrecords, dropped_count, dropped_ns);
-	}
-	PG_FINALLY();
-	{
-		pwet_in_callback = false;
-	}
-	PG_END_TRY();
+	pwet_in_callback = true;
+	pwet_account_batch(records, nrecords, dropped_count, dropped_ns);
+	pwet_in_callback = false;
 }
 
 /* ----------------------------------------------------------------------
@@ -1060,15 +1067,45 @@ pwet_drain_cb(const WaitEventRecord *records, int nrecords,
  * ----------------------------------------------------------------------
  */
 
+/*
+ * Has this process got far enough in its start-up for reconcile to work?
+ * With the custom statistics kind, its init_backend_cb says so.  Without the
+ * kind (capture was off when the library was loaded) there is no such
+ * callback, and the test is direct: a process of the server with a PGPROC.
+ */
+static inline bool
+pwet_process_ready(void)
+{
+	if (pwet_kind_registered)
+		return pwet_backend_ready;
+	return IsUnderPostmaster && MyProc != NULL &&
+		MyProcNumber != INVALID_PROC_NUMBER;
+}
+
 /* Is this a point where reconcile may drain, allocate and take locks? */
 static inline bool
 pwet_at_safe_point(void)
 {
-	return pwet_backend_ready && !pwet_exiting && !pwet_in_callback &&
-		!pwet_in_reconcile && IsUnderPostmaster &&
+	return pwet_process_ready() && !pwet_exiting && !pwet_in_callback &&
+		!pwet_in_reconcile && IsUnderPostmaster && pwet_ctl != NULL &&
 		MyProcNumber != INVALID_PROC_NUMBER && MyProcNumber < PWET_NUM_SLOTS &&
 		InterruptHoldoffCount == 0 && CritSectionCount == 0 &&
 		!proc_exit_inprogress;
+}
+
+/*
+ * Leave an error handler of reconcile: release the LWLocks the failed code
+ * may hold (see the header: the caller holds none), then put back the
+ * counters that ereport(ERROR) reset, then the memory context.  The order
+ * matters: LWLockReleaseAll() balances its own HOLD/RESUME_INTERRUPTS and
+ * must run while the count is still the zero that errfinish() left.
+ */
+static void
+pwet_error_recover(MemoryContext oldcxt, const PwetHoldoffs *holdoffs)
+{
+	LWLockReleaseAll();
+	pwet_restore_holdoffs(holdoffs);
+	MemoryContextSwitchTo(oldcxt);
 }
 
 static void
@@ -1099,6 +1136,16 @@ pwet_reconcile_steps(void)
 			 * off for them later.  With no other consumer the check below
 			 * finds no buffer and enables timing ourselves.
 			 */
+			if (!pwet_exit_registered)
+			{
+				/*
+				 * Before the first registration, so that the exit callback
+				 * runs after core's final drain (LIFO); kept for the life of
+				 * the process, and a no-op when there is nothing to undo.
+				 */
+				before_shmem_exit(pwet_exit, (Datum) 0);
+				pwet_exit_registered = true;
+			}
 			pwet_identity_publish();
 			pgstat_register_wait_event_consumer(pwet_drain_cb, NULL);
 			pwet_registered = true;
@@ -1107,11 +1154,20 @@ pwet_reconcile_steps(void)
 
 		if (!pwet_we_enabled_timing && wait_event_report_state.buf == NULL)
 		{
+			pwet_enable_attempted = true;
 			pgstat_set_wait_event_timing_enabled(true,
 												 WAIT_EVENT_BUF_DEFAULT_CAP);
+			pwet_enable_attempted = false;
 			pwet_we_enabled_timing = true;
 			pgstat_set_wait_event_drain_interval(WAIT_EVENT_DRAIN_INTERVAL_NS);
 		}
+
+		/*
+		 * The payload: allocation and locks, may throw; an error takes the
+		 * process to off through the caller's handler.
+		 */
+		if (pwet_my_stats == NULL)
+			pwet_attach_payload();
 
 		/*
 		 * The tag is set once per reconcile.  The trace level is not
@@ -1136,13 +1192,16 @@ pwet_reconcile_steps(void)
 		{
 			/*
 			 * Turning timing off drains first, and our callback accounts the
-			 * batch by each record's own level; unregistering drains again
-			 * if timing stays on for another consumer.  Timing that we did
-			 * not enable is left on.
+			 * batch by each record's own level; unregistering drains again if
+			 * timing stays on for another consumer.  Timing that we did not
+			 * enable is left on.
 			 */
-			if (pwet_we_enabled_timing && wait_event_report_state.buf != NULL)
+			if ((pwet_we_enabled_timing &&
+				 wait_event_report_state.buf != NULL) ||
+				pwet_enable_attempted)
 				pgstat_set_wait_event_timing_enabled(false, 0);
 			pwet_we_enabled_timing = false;
+			pwet_enable_attempted = false;
 			pgstat_unregister_wait_event_consumer(pwet_drain_cb, NULL);
 			pwet_registered = false;
 		}
@@ -1183,14 +1242,20 @@ pwet_reconcile_force_off(void)
 	}
 	PG_CATCH();
 	{
-		pwet_restore_holdoffs(&holdoffs);
-		MemoryContextSwitchTo(oldcxt);
+		pwet_error_recover(oldcxt, &holdoffs);
 		FlushErrorState();
-		pwet_registered = false;
-		pwet_we_enabled_timing = false;
-		pwet_xact_registered = false;
-		pwet_my_stats = NULL;
+
+		/*
+		 * The state flags are updated by the steps only after each step has
+		 * succeeded, so they still describe what is really in place; they are
+		 * not touched here (a consumer that stays registered must still be
+		 * unregistered by the next attempt, and a callback registered twice
+		 * would run twice).  The payload pointer is cleared by the release
+		 * itself.  Not pending: the next SET or reload retries from the true
+		 * state.
+		 */
 		pwet_level = PWET_CAPTURE_OFF;
+		pwet_reconcile_failed = true;
 	}
 	PG_END_TRY();
 }
@@ -1224,10 +1289,14 @@ pwet_reconcile(void)
 	{
 		ErrorData  *edata;
 
-		pwet_restore_holdoffs(&holdoffs);
-		MemoryContextSwitchTo(oldcxt);
+		pwet_error_recover(oldcxt, &holdoffs);
 		edata = CopyErrorData();
 		FlushErrorState();
+
+		/* a DSA chunk allocated for a payload that was never published */
+		if (DsaPointerIsValid(pwet_attaching_ptr) && pwet_stats_dsa != NULL)
+			dsa_free(pwet_stats_dsa, pwet_attaching_ptr);
+		pwet_attaching_ptr = InvalidDsaPointer;
 		ereport(LOG,
 				(errmsg("pg_wait_event_tracing: could not change the capture level, capture is turned off in this process: %s",
 						edata->message)));
@@ -1246,6 +1315,16 @@ pwet_reconcile_if_pending(void)
 {
 	if (pwet_reconcile_pending && pwet_at_safe_point())
 		pwet_reconcile();
+}
+
+/*
+ * Is this the postmaster (or a single-user process) applying a changed
+ * setting after start-up, as opposed to the library loading?
+ */
+static inline bool
+pwet_in_postmaster_reload(void)
+{
+	return !IsUnderPostmaster && !process_shared_preload_libraries_in_progress;
 }
 
 /*
@@ -1270,7 +1349,16 @@ pwet_assign_capture(int newval, void *extra)
 		pwet_reconcile();
 	else
 	{
-		pwet_reconcile_pending = true;
+		/*
+		 * Nothing to complete when the new level is off and nothing is
+		 * registered, enabled or attached: a process that starts with the
+		 * default (the assign hook runs before it has a PGPROC) must not show
+		 * a pending change.
+		 */
+		pwet_reconcile_pending = (newval != PWET_CAPTURE_OFF ||
+								  pwet_registered || pwet_xact_registered ||
+								  pwet_my_stats != NULL ||
+								  pwet_enable_attempted);
 
 		/*
 		 * A pending change to a level that is on must find the transaction
@@ -1278,14 +1366,53 @@ pwet_assign_capture(int newval, void *extra)
 		 * is off just now (a SET LOCAL ... = off reverting at commit): the
 		 * callback is registered only while capture is on.  Registering is a
 		 * small allocation in TopMemoryContext and needs no safe point.
-		 * Reconcile keeps the registration if the level is on and removes
-		 * it again otherwise.
+		 * Reconcile keeps the registration if the level is on and removes it
+		 * again otherwise.
+		 *
+		 * The postmaster registers it too when the setting is changed by a
+		 * reload (not while the library is loading): the processes it forks
+		 * afterwards inherit the callback and the pending change, and a
+		 * backend completes it in the commit of its start-up transaction.
+		 * Going back to off, the postmaster removes it again, so that an off
+		 * server has no callback in any new process.
+		 *
+		 * The allocation can fail, and this hook can run in a commit that has
+		 * already been recorded, where an error is a PANIC.  Hold-offs are
+		 * put back and the change stays pending; no LWLock is released here,
+		 * because the caller may hold some (the reason for being at an unsafe
+		 * point), and the code in the PG_TRY takes none.
 		 */
-		if (newval != PWET_CAPTURE_OFF && pwet_backend_ready &&
-			!pwet_exiting && !pwet_xact_registered)
+		if (newval != PWET_CAPTURE_OFF)
 		{
-			RegisterXactCallback(pwet_xact_callback, NULL);
-			pwet_xact_registered = true;
+			if (!pwet_exiting && !pwet_xact_registered &&
+				(pwet_process_ready() || pwet_in_postmaster_reload()))
+			{
+				MemoryContext oldcxt = CurrentMemoryContext;
+				PwetHoldoffs holdoffs;
+
+				pwet_save_holdoffs(&holdoffs);
+				PG_TRY();
+				{
+					RegisterXactCallback(pwet_xact_callback, NULL);
+					pwet_xact_registered = true;
+				}
+				PG_CATCH();
+				{
+					pwet_restore_holdoffs(&holdoffs);
+					MemoryContextSwitchTo(oldcxt);
+					FlushErrorState();
+				}
+				PG_END_TRY();
+			}
+		}
+		else if (pwet_in_postmaster_reload())
+		{
+			if (pwet_xact_registered)
+			{
+				UnregisterXactCallback(pwet_xact_callback, NULL);
+				pwet_xact_registered = false;
+			}
+			pwet_reconcile_pending = false;
 		}
 		pwet_publish_flags();
 	}
@@ -1364,7 +1491,7 @@ pwet_exit(int code, Datum arg)
 
 	/* from here on the identity is gone before the payload is touched */
 	pwet_identity_clear();
-	if (pwet_my_stats != NULL || pwet_ctl != NULL)
+	if (pwet_ctl != NULL)
 	{
 		PwetSlot   *slot = &pwet_ctl[MyProcNumber];
 
@@ -1384,9 +1511,10 @@ pwet_exit(int code, Datum arg)
 }
 
 /*
- * Called once in every process that runs BaseInit(), by pgstat_initialize().
- * Registers the exit callback first, then reconciles if capture is
- * configured.  The postmaster's statics are inherited by a forked child and
+ * Called once in every process that runs BaseInit(), by pgstat_initialize();
+ * the custom statistics kind exists only if capture was configured on when
+ * the library was loaded.  Registers the exit callback first, then reconciles
+ * if capture is configured.  The postmaster's statics are inherited by a forked child and
  * a child of EXEC_BACKEND has run the assign hook before it gets here, so
  * "wanted" and "pending" may already be set; what has to hold is that
  * nothing is registered yet.
@@ -1398,8 +1526,9 @@ pwet_pgstat_init_backend(void)
 		MyProcNumber == INVALID_PROC_NUMBER || MyProcNumber >= PWET_NUM_SLOTS)
 		return;
 
-	Assert(!pwet_registered && !pwet_xact_registered &&
-		   pwet_hooks_installed == 0 && !pwet_we_enabled_timing);
+	/* the postmaster may have registered the xact callback: it is inherited */
+	Assert(!pwet_registered && pwet_hooks_installed == 0 &&
+		   !pwet_we_enabled_timing && !pwet_enable_attempted);
 	Assert(wait_event_report_state.buf == NULL);
 
 	if (!pwet_exit_registered)
@@ -2012,8 +2141,8 @@ pg_wait_event_tracing_get_processes(PG_FUNCTION_ARGS)
 	{
 		PgBackendStatus *beentry;
 		PwetSlot   *slot = &pwet_ctl[procnumber];
-		Datum		values[13];
-		bool		nulls[13] = {0};
+		Datum		values[14];
+		bool		nulls[14] = {0};
 		uint32		flags = 0;
 		uint64		drains = 0,
 					records = 0,
@@ -2064,6 +2193,7 @@ pg_wait_event_tracing_get_processes(PG_FUNCTION_ARGS)
 		values[10] = Int64GetDatum((int64) markers_dropped);
 		values[11] = BoolGetDatum((flags & PWET_PUB_FAILED) != 0);
 		values[12] = BoolGetDatum((flags & PWET_PUB_PENDING) != 0);
+		values[13] = BoolGetDatum((flags & PWET_PUB_XACT) != 0);
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
 
@@ -2071,21 +2201,98 @@ pg_wait_event_tracing_get_processes(PG_FUNCTION_ARGS)
 }
 
 /*
- * pg_wait_event_tracing_bench_drain(n int, k int DEFAULT 200) returns float8
+ * pg_wait_event_tracing_bench_drain(n int, k int DEFAULT 200,
+ *		OUT fixed_ns_per_record float8, OUT random_ns_per_record float8)
  *
- * Microbenchmark of the stats drain callback, for superusers: builds one
- * synthetic batch of n records (three quarters flat events of several
- * classes, one quarter LWLock tranches, all with a valid stats tag and
- * durations spread over the histogram) and feeds it k times to the callback
- * on a private payload.  Returns nanoseconds per record.  The process's own
- * capture state, payload and published counters are not touched.
+ * Microbenchmark of the stats drain callback, for superusers.  The callback
+ * is fed batches of n records (three quarters flat events of several
+ * classes, one quarter LWLock tranches, all with a valid stats tag) k times
+ * on a private payload, and the time per record is returned twice:
+ *
+ *   fixed_ns_per_record   one batch with a repeating pattern, fed k times;
+ *                         the branch predictor learns it, so this is a lower
+ *                         bound;
+ *   random_ns_per_record  PWET_BENCH_BATCHES distinct batches with random
+ *                         events, tranches and log-uniform durations
+ *                         (2^7..2^25 ns), cycled k times in total.  The gate
+ *                         is judged on this one.
+ *
+ * The process's own capture state, payload and published counters are not
+ * touched.
  */
+#define PWET_BENCH_BATCHES 64
+
+static const uint32 pwet_bench_classes[] = {PG_WAIT_IPC, PG_WAIT_IO,
+PG_WAIT_CLIENT, PG_WAIT_TIMEOUT, PG_WAIT_ACTIVITY};
+
+static void
+pwet_bench_fill_fixed(WaitEventRecord *recs, int n)
+{
+	for (int i = 0; i < n; i++)
+	{
+		int			ev = (i * 7) % 4;
+
+		if (i % 4 == 3)
+			recs[i].wait_event_info = PG_WAIT_LWLOCK | (uint32) (1 + (i / 4) % 32);
+		else
+			recs[i].wait_event_info =
+				pwet_bench_classes[i % lengthof(pwet_bench_classes)] | (uint32) ev;
+		recs[i].context = PWET_TAG(PWET_LEVEL_STATS);
+		recs[i].duration_ns = INT64CONST(1) << (7 + (i * 7) % 18);
+		recs[i].end_ns = i;
+	}
+}
+
+static void
+pwet_bench_fill_random(WaitEventRecord *recs, int n, pg_prng_state *prng)
+{
+	for (int i = 0; i < n; i++)
+	{
+		int			e = (int) pg_prng_uint64_range(prng, 7, 25);
+
+		if (pg_prng_uint64_range(prng, 0, 3) == 3)
+			recs[i].wait_event_info = PG_WAIT_LWLOCK |
+				(uint32) pg_prng_uint64_range(prng, 1, 32);
+		else
+		{
+			uint32		cls = pwet_bench_classes[pg_prng_uint64_range(prng, 0, lengthof(pwet_bench_classes) - 1)];
+			int			nev = pwet_class_n[cls >> 24];
+
+			recs[i].wait_event_info = cls |
+				(uint32) pg_prng_uint64_range(prng, 0, Max(nev, 1) - 1);
+		}
+		recs[i].context = PWET_TAG(PWET_LEVEL_STATS);
+		recs[i].duration_ns = (INT64CONST(1) << e) |
+			(int64) pg_prng_uint64_range(prng, 0, (INT64CONST(1) << e) - 1);
+		recs[i].end_ns = i;
+	}
+}
+
+/* ns per record for k batches taken round-robin from nbatch batches */
+static double
+pwet_bench_time(WaitEventRecord *recs, int nbatch, int n, int k)
+{
+	instr_time	t0,
+				t1;
+
+	/* warm up one pass over every batch, then measure */
+	for (int b = 0; b < nbatch; b++)
+		pwet_drain_cb(recs + (size_t) b * n, n, 0, 0, NULL);
+	INSTR_TIME_SET_CURRENT(t0);
+	for (int j = 0; j < k; j++)
+		pwet_drain_cb(recs + (size_t) (j % nbatch) * n, n, 0, 0, NULL);
+	INSTR_TIME_SET_CURRENT(t1);
+	INSTR_TIME_SUBTRACT(t1, t0);
+	return (double) INSTR_TIME_GET_NANOSEC(t1) / ((double) n * (double) k);
+}
+
 Datum
 pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 {
 	int			n = PG_GETARG_INT32(0);
 	int			k = PG_ARGISNULL(1) ? 200 : PG_GETARG_INT32(1);
-	WaitEventRecord *recs;
+	WaitEventRecord *fixed;
+	WaitEventRecord *random_recs;
 	PwetStats  *priv;
 	PwetStats  *saved_stats = pwet_my_stats;
 	bool		saved_identity = pwet_identity_set;
@@ -2094,12 +2301,15 @@ pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 	uint64		saved_ctr[4] = {pwet_n_drains, pwet_n_records,
 	pwet_n_dropped_waits, pwet_n_dropped_ns};
 	uint32		saved_reset_gen = pwet_last_reset_generation;
-	instr_time	t0,
-				t1;
-	static const uint32 classes[] = {PG_WAIT_IPC, PG_WAIT_IO, PG_WAIT_CLIENT,
-	PG_WAIT_TIMEOUT, PG_WAIT_ACTIVITY};
-	double		result;
+	pg_prng_state prng;
+	double		fixed_ns = 0,
+				random_ns = 0;
+	TupleDesc	tupdesc;
+	Datum		values[2];
+	bool		nulls[2] = {0};
 
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
 	if (!superuser())
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -2113,19 +2323,14 @@ pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("pg_wait_event_tracing is not loaded")));
 
-	recs = palloc(mul_size(n, sizeof(WaitEventRecord)));
-	for (int i = 0; i < n; i++)
-	{
-		int			ev = (i * 7) % 4;
+	fixed = palloc(mul_size(n, sizeof(WaitEventRecord)));
+	pwet_bench_fill_fixed(fixed, n);
 
-		if (i % 4 == 3)
-			recs[i].wait_event_info = PG_WAIT_LWLOCK | (uint32) (1 + (i / 4) % 32);
-		else
-			recs[i].wait_event_info = classes[i % lengthof(classes)] | (uint32) ev;
-		recs[i].context = PWET_TAG(PWET_LEVEL_STATS);
-		recs[i].duration_ns = INT64CONST(1) << (7 + (i * 7) % 18);
-		recs[i].end_ns = i;
-	}
+	random_recs = palloc(mul_size(mul_size(n, PWET_BENCH_BATCHES),
+								  sizeof(WaitEventRecord)));
+	pg_prng_seed(&prng, UINT64CONST(0x5EED5EED));
+	for (int b = 0; b < PWET_BENCH_BATCHES; b++)
+		pwet_bench_fill_random(random_recs + (size_t) b * n, n, &prng);
 
 	priv = palloc0(pwet_stats_payload_size(pwet_max_tranches));
 	pg_atomic_init_u32(&priv->struct_seq, 0);
@@ -2139,12 +2344,8 @@ pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 		pwet_level = PWET_CAPTURE_STATS;
 		pwet_last_reset_generation = pg_atomic_read_u32(&pwet_ctl[MyProcNumber].reset_generation);
 
-		/* warm up, then measure */
-		pwet_drain_cb(recs, n, 0, 0, NULL);
-		INSTR_TIME_SET_CURRENT(t0);
-		for (int j = 0; j < k; j++)
-			pwet_drain_cb(recs, n, 0, 0, NULL);
-		INSTR_TIME_SET_CURRENT(t1);
+		fixed_ns = pwet_bench_time(fixed, 1, n, k);
+		random_ns = pwet_bench_time(random_recs, PWET_BENCH_BATCHES, n, k);
 	}
 	PG_FINALLY();
 	{
@@ -2160,11 +2361,13 @@ pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 	}
 	PG_END_TRY();
 
-	INSTR_TIME_SUBTRACT(t1, t0);
-	result = (double) INSTR_TIME_GET_NANOSEC(t1) / ((double) n * (double) k);
 	pfree(priv);
-	pfree(recs);
-	PG_RETURN_FLOAT8(result);
+	pfree(fixed);
+	pfree(random_recs);
+
+	values[0] = Float8GetDatum(fixed_ns);
+	values[1] = Float8GetDatum(random_ns);
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
 
 /* ----------------------------------------------------------------------
@@ -2235,7 +2438,20 @@ _PG_init(void)
 							 NULL);
 	MarkGUCPrefixReserved("pg_wait_event_tracing");
 
-	pgstat_register_kind(PWET_PGSTAT_KIND, &pwet_pgstat_kind);
+	/*
+	 * Only a server that starts with capture on has a per-process start hook
+	 * (A1): the kind makes every statistics flush and snapshot walk one more
+	 * kind, which an off server must not pay.  pwet_capture holds the
+	 * configured value now.  Under EXEC_BACKEND a child decides from the
+	 * value the postmaster passed on, which can differ from the postmaster's
+	 * current one; the kind has no entries and no shared memory, so a
+	 * mismatch is harmless.
+	 */
+	if (pwet_capture != PWET_CAPTURE_OFF)
+	{
+		pgstat_register_kind(PWET_PGSTAT_KIND, &pwet_pgstat_kind);
+		pwet_kind_registered = true;
+	}
 
 	prev_shmem_request_hook = shmem_request_hook;
 	shmem_request_hook = pwet_shmem_request;
@@ -2256,6 +2472,7 @@ PG_FUNCTION_INFO_V1(pwet_test_struct_seq);
 PG_FUNCTION_INFO_V1(pwet_test_new_tranches);
 PG_FUNCTION_INFO_V1(pwet_test_waits);
 PG_FUNCTION_INFO_V1(pwet_test_set_interval);
+PG_FUNCTION_INFO_V1(pwet_test_kind_registered);
 
 #define PWET_TEST_CHECK(cond) \
 	do { \
@@ -2352,6 +2569,16 @@ pwet_test_lwlock_table(PG_FUNCTION_ARGS)
 		for (k = 0; k < 32; k++)
 			PWET_TEST_CHECK(entries[k].tranche_id == PWET_LWLOCK_EMPTY);
 		PWET_TEST_CHECK(pwet_lwlock_hash_events(p)[0].count == 0);
+
+		/* the empty-slot marker is a valid tranche id and is never admitted */
+		{
+			bool		in_bracket = false;
+
+			PWET_TEST_CHECK(pwet_lwlock_lookup(p, PWET_LWLOCK_EMPTY,
+											   &in_bracket) == NULL);
+			PWET_TEST_CHECK(!in_bracket);
+			PWET_TEST_CHECK(p->lwlock_hash.num_used == 0);
+		}
 	}
 
 	PG_RETURN_VOID();
@@ -2499,6 +2726,17 @@ pwet_test_set_interval(PG_FUNCTION_ARGS)
 {
 	pgstat_set_wait_event_drain_interval(PG_GETARG_INT64(0));
 	PG_RETURN_VOID();
+}
+
+/*
+ * pwet_test_kind_registered(): does core know our custom statistics kind?
+ * Asked of core's kind table, not of a flag of ours (R0: no kind with capture
+ * off at library load).
+ */
+Datum
+pwet_test_kind_registered(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(pgstat_get_kind_info(PWET_PGSTAT_KIND) != NULL);
 }
 
 #endif							/* USE_ASSERT_CHECKING */

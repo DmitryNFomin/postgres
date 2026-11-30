@@ -1,15 +1,22 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
-# A failure while the consumer attaches its statistics storage.
+# A failure while capture is switched on: attaching the statistics storage.
 #
-# The consumer attaches the payload the first time the drain callback runs
-# in a process.  That code runs at an interrupt hub, possibly in a process
-# that cannot recover from an error (the startup process), so an error there
-# must never escape the callback: it is reported with one LOG line, the
-# process is turned off, and the statement that triggered the drain
-# succeeds.  The injection point "pg-wait-event-tracing-attach" makes the
-# attach fail.  Afterwards the capture setting must work again: the next SET
-# reconciles at once, and the process records.
+# Reconcile attaches the payload (the DSA allocation) when it turns capture
+# on, so a failure is handled where errors are handled and in every process
+# type: the process goes to off synchronously, with one LOG line and the
+# failure visible in the process view (reconcile_failed), and nothing is left
+# half done -- no registered consumer, no timing buffer, no transaction
+# callback, so no "enabled but dropping" state can last.  The injection point
+# "pg-wait-event-tracing-attach" makes the attach fail.  Afterwards the
+# capture setting must work again: in a backend the next SET reconciles at
+# once, and in an auxiliary process the next change of the setting by a
+# reload does.
+#
+# The drain callback is throw-free and has no error path of its own; the
+# hold-off regression case of the callback (an error caught while an idle
+# backend reads its next command with query cancel held off) belongs to the
+# drain-error injection point of the statement-hook commit.
 
 use strict;
 use warnings FATAL => 'all';
@@ -33,44 +40,44 @@ debug_parallel_query = off
 $node->start;
 $node->safe_psql('postgres', 'CREATE EXTENSION pg_wait_event_tracing');
 $node->safe_psql('postgres', 'CREATE EXTENSION injection_points');
-$node->safe_psql('postgres', 'CREATE EXTENSION test_wait_timing');
 
 my $S = $node->background_psql('postgres');
 my $STATE = q(SELECT level || ' ' || registered || ' ' || timing_enabled
-	|| ' ' || pending || ' ' || reconcile_failed
+	|| ' ' || pending || ' ' || reconcile_failed || ' ' || xact_callback
 	FROM pg_wait_event_tracing_processes WHERE pid = pg_backend_pid());
+my $FAILED = 'off false false false true false';
 
+# Failure lines of the log since $offset; with $not_backends only those of
+# server processes that are not client backends (a connection made while the
+# injection point is attached inherits the change and fails at its own start
+# too, which is expected and not what the auxiliary-process case counts).
+sub failures
+{
+	my ($offset, $not_backends) = @_;
+	my $log = slurp_file($node->logfile, $offset);
+	my @lines = grep { /could not change the capture level[^\n]*attach/ }
+	  split(/\n/, $log);
+	@lines = grep { !/ client backend\[/ } @lines if $not_backends;
+	return scalar(@lines);
+}
+
+# ---------------------------------------------------------------------
+# A backend
+# ---------------------------------------------------------------------
 $node->safe_psql('postgres',
 	"SELECT injection_points_attach('$point', 'error')");
 
 my $offset = -s $node->logfile;
 
-# The SET registers the consumer and enables timing at once.  A drain, which
-# is what attaches the payload and, with the injection point, fails, comes
-# when the interval since enabling has passed, so on a slow machine it can
-# come before the next statement; whether it has is not what is checked.
-my $QUIET =
-  'SELECT 1 FROM (SELECT wt_set_interval_ns(1000000000000000)) q WHERE false';
-like($S->query_safe(
-		"SET pg_wait_event_tracing.capture = stats \\; $STATE;"),
-	qr/^stats true true /,
-	'the SET registers the consumer and enables timing');
-
-$S->query_safe('SELECT pg_sleep(0.01)');
-
-# The reader delivers the buffered waits; the callback fails to attach.  The
-# statement itself succeeds.
+# The SET itself succeeds, and the process is at off at once.
 is($S->query_safe(
-		q(SELECT count(*) FROM pg_stat_get_wait_event_timing(pg_backend_pid()))),
-	'0', 'the statement that drained the buffer succeeds');
-
-is($S->query_safe($STATE), 'off false false false true',
-	'the process is at off, with the failure recorded');
-
-my $log = slurp_file($node->logfile, $offset);
-my @lines = $log =~ /(could not attach statistics storage[^\n]*)/g;
-is(scalar(@lines), 1, 'exactly one LOG line was written');
-like($lines[0] // '', qr/turned off in this process/,
+		"SET pg_wait_event_tracing.capture = stats \\; $STATE;"),
+	$FAILED,
+	'a failed attach turns the process off synchronously, with the failure recorded'
+);
+is(failures($offset), 1, 'exactly one LOG line was written');
+like(slurp_file($node->logfile, $offset),
+	qr/capture is turned off in this process/,
 	'...and it says the process is turned off');
 
 # Statements keep working, and nothing is recorded or retried.
@@ -78,64 +85,106 @@ $S->query_safe('SELECT pg_sleep(0.01)');
 is($S->query_safe(
 		q(SELECT count(*) FROM pg_stat_get_wait_event_timing(pg_backend_pid()))),
 	'0', 'later statements succeed and record nothing');
-$log = slurp_file($node->logfile, $offset);
-@lines = $log =~ /(could not attach statistics storage[^\n]*)/g;
-is(scalar(@lines), 1, '...and no further LOG line appears');
+is($S->query_safe($STATE), $FAILED, '...and the state is unchanged');
+is(failures($offset), 1, '...and no further LOG line appears');
 
 # The failure must not wedge the lifecycle: the next SET reconciles at once,
 # inside a transaction block where no commit can complete anything later.
 $node->safe_psql('postgres', "SELECT injection_points_detach('$point')");
 is($S->query_safe(
 		"BEGIN; SET pg_wait_event_tracing.capture = stats; $STATE; COMMIT;"),
-	'stats true true false false',
+	'stats true true false false true',
 	'a SET after the failure reconciles synchronously and clears the failure');
 
-# And the process now attaches and records.
+# And the process now records.
 $S->query_safe('SELECT pg_sleep(0.01)');
 cmp_ok($S->query_safe(
 		q(SELECT sum(calls) FROM pg_stat_get_wait_event_timing(pg_backend_pid())
 		  WHERE wait_event = 'PgSleep')), '>=', 1,
 	'after the SET the process records again');
-$log = slurp_file($node->logfile, $offset);
-@lines = $log =~ /(could not attach statistics storage[^\n]*)/g;
-is(scalar(@lines), 1, 'no new failure was logged');
+is(failures($offset), 1, 'no new failure was logged');
 
-# A failed attach in a session that then goes off and on by itself.
+# A second session fails the same way, and SET off clears the failure.
 $node->safe_psql('postgres',
 	"SELECT injection_points_attach('$point', 'error')");
 my $S2 = $node->background_psql('postgres');
-$S2->query_safe("SET pg_wait_event_tracing.capture = stats; $QUIET;");
-$S2->query_safe('SELECT pg_sleep(0.01)');
-$S2->query_safe(
-	q(SELECT count(*) FROM pg_stat_get_wait_event_timing(pg_backend_pid())));
-is($S2->query_safe($STATE), 'off false false false true',
-	'a second session fails the same way');
+$S2->query_safe('SET pg_wait_event_tracing.capture = stats');
+is($S2->query_safe($STATE), $FAILED, 'a second session fails the same way');
 $S2->query_safe('SET pg_wait_event_tracing.capture = off');
-is($S2->query_safe($STATE), 'off false false false false',
+is($S2->query_safe($STATE), 'off false false false false false',
 	'SET off clears the failure');
 $S2->quit;
 $node->safe_psql('postgres', "SELECT injection_points_detach('$point')");
+$S->query_safe('SET pg_wait_event_tracing.capture = off');
 
-# The same failure where the drain is served while the backend is idle.  With
-# a drain interval of zero every wait that ends asks for a drain; the commit
-# of the CREATE TABLE below ends a WAL write after the statement's last
-# interrupt check, so the request is served when the backend goes back to
-# reading its next command, with query cancel held off.  An error caught
-# there must leave that hold-off count as it found it, or the next read of a
-# command trips over it.
+# ---------------------------------------------------------------------
+# An auxiliary process, through a reload: it has no statement, no commit
+# and no module call that could complete anything later, so the attach
+# failure must leave it at off by itself.
+# ---------------------------------------------------------------------
+my $aux = q('checkpointer', 'walwriter', 'background writer');
+sub aux_state
+{
+	my ($registered, $level, $failed) = @_;
+	return "SELECT count(*) = 3 AND bool_and("
+	  . "registered = $registered AND timing_enabled = $registered "
+	  . "AND level = '$level' AND reconcile_failed = $failed "
+	  . "AND xact_callback = $registered AND NOT pending) "
+	  . "FROM pg_wait_event_tracing_processes "
+	  . "WHERE backend_type IN ($aux)";
+}
+
 $node->safe_psql('postgres',
 	"SELECT injection_points_attach('$point', 'error')");
-my $S3 = $node->background_psql('postgres');
-$S3->query_safe(
-	'SET pg_wait_event_tracing.capture = stats; SELECT wt_set_interval_ns(0);'
+$offset = -s $node->logfile;
+$node->safe_psql(
+	'postgres', q(
+	ALTER SYSTEM SET pg_wait_event_tracing.capture = 'stats';
+	SELECT pg_reload_conf();
+));
+ok( $node->poll_query_until('postgres', aux_state('false', 'off', 'true')),
+	'checkpointer, walwriter and background writer are at off with the failure recorded'
 );
-$S3->query_safe('CREATE TABLE pwet_idle_drain (a int)');
-is($S3->query_safe($STATE), 'off false false false true',
-	'a failure served while idle turns the process off and the backend survives'
-);
-$S3->query_safe('DROP TABLE pwet_idle_drain');
-$S3->quit;
+cmp_ok(failures($offset, 1), '>=', 3,
+	'each of them logged the failure');
+
+# Not "enabled but dropping": no auxiliary process has timing or a consumer,
+# and nothing is pending that could retry or log again.
+is( $node->safe_psql(
+		'postgres', q(
+		SELECT count(*) FROM pg_wait_event_tracing_processes
+		WHERE backend_type IN ('checkpointer', 'walwriter', 'background writer')
+		  AND (timing_enabled OR registered OR pending OR hooks <> 0)
+	)),
+	'0', 'no auxiliary process is left enabled, registered or pending');
+
+# Other processes (I/O workers, launchers) fail at their own pace after the
+# three above; let the count settle before looking for retries.
+$node->safe_psql('postgres', 'CHECKPOINT');
+sleep(1);
+my $logged = failures($offset, 1);
+$node->safe_psql('postgres', 'CHECKPOINT');
+sleep(1);
+is(failures($offset, 1), $logged,
+	'...and nothing is retried or logged again');
+
+# The next change of the setting reconciles again and now succeeds.
 $node->safe_psql('postgres', "SELECT injection_points_detach('$point')");
+$node->safe_psql(
+	'postgres', q(
+	ALTER SYSTEM SET pg_wait_event_tracing.capture = 'trace';
+	SELECT pg_reload_conf();
+));
+ok( $node->poll_query_until('postgres', aux_state('true', 'trace', 'false')),
+	'a reload that changes the setting clears the failure and enables them');
+
+$node->safe_psql(
+	'postgres', q(
+	ALTER SYSTEM RESET pg_wait_event_tracing.capture;
+	SELECT pg_reload_conf();
+));
+ok( $node->poll_query_until('postgres', aux_state('false', 'off', 'false')),
+	'and a reload back to off disables them again');
 
 $S->quit;
 $node->stop;

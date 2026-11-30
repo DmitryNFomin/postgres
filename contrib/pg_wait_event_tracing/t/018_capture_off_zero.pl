@@ -2,15 +2,28 @@
 
 # Zero cost with capture off (R0).
 #
-# With the library preloaded and pg_wait_event_tracing.capture = off, the
-# module must never register a consumer, enable wait event timing, install a
-# hook or a transaction callback, or touch its shared memory, in any
-# process.  The process view reports what each process published and, for
-# the calling session, its live state; both must say "nothing", for every
-# process, and 10 000 statements must not change the module's shared memory
-# or DSM footprint.  Then core's own timing consumer from test_wait_timing,
-# loaded in the same session, must be able to enable and disable timing
-# without the module interfering.
+# With the library preloaded and pg_wait_event_tracing.capture = off at
+# server start, the module must not have registered its custom statistics
+# kind, and must never register a consumer, enable wait event timing,
+# install a hook or a transaction callback, or touch its shared memory.
+# What this test proves, and what it does not:
+#
+#  - no process ever ran the module's reconcile (every process shows what a
+#    process that published nothing shows: level off, nothing registered, no
+#    transaction callback, no hook, nothing pending or failed, no drains);
+#  - the calling session, whose state is read live, has no timing buffer, no
+#    consumer and no transaction callback;
+#  - no payload and no DSA area exists, and 10 000 statements leave the
+#    module's shared memory and DSM footprint unchanged;
+#  - core's own timing consumer from test_wait_timing, loaded in the same
+#    session, can enable and disable timing without the module interfering;
+#  - (assert builds) core's statistics kind table has no entry for the
+#    module's kind.
+#
+# It does not prove that a process other than the caller has no timing
+# buffer: a process that never ran reconcile publishes nothing, so for those
+# the view shows defaults by construction.  The per-wait zero-cost proof for
+# other processes is the benchmark kit's v18-off against hook-null.
 
 use strict;
 use warnings FATAL => 'all';
@@ -35,6 +48,7 @@ $node->safe_psql('postgres', 'CREATE EXTENSION test_wait_timing');
 my $untouched = q(
 	SELECT count(*) || ' processes, ' ||
 	       count(*) FILTER (WHERE registered OR timing_enabled OR hooks <> 0
+	                        OR xact_callback
 	                        OR level <> 'off' OR pending OR reconcile_failed
 	                        OR drains <> 0 OR records <> 0 OR dropped <> 0)
 	       || ' touched'
@@ -49,9 +63,9 @@ like($node->safe_psql('postgres', $untouched),
 is( $node->safe_psql(
 		'postgres', q(
 		SELECT level || ' ' || registered || ' ' || timing_enabled || ' '
-		       || hooks || ' ' || pending
+		       || hooks || ' ' || pending || ' ' || xact_callback
 		FROM pg_wait_event_tracing_processes WHERE pid = pg_backend_pid())),
-	'off false false 0 false',
+	'off false false 0 false false',
 	'the calling session has nothing registered or enabled');
 
 # The module's shared memory and DSM footprint.  Nothing below may change
@@ -102,20 +116,35 @@ is( $s->query_safe(q(SELECT callbacks || '/' || records FROM wt_seen(1))),
 	'1/2', "the other consumer receives its two records in the same session");
 is( $s->query_safe(
 		q(SELECT level || ' ' || registered || ' ' || timing_enabled || ' '
-		         || hooks || ' ' || drains
+		         || hooks || ' ' || drains || ' ' || xact_callback
 		  FROM pg_wait_event_tracing_processes WHERE pid = pg_backend_pid())),
-	'off false true 0 0',
+	'off false true 0 0 false',
 	'timing is on for the other consumer; the module is not registered and saw nothing'
 );
 $s->query_safe(q(SELECT wt_disable()));
 is( $s->query_safe(
 		q(SELECT level || ' ' || registered || ' ' || timing_enabled || ' '
-		         || hooks || ' ' || drains
+		         || hooks || ' ' || drains || ' ' || xact_callback
 		  FROM pg_wait_event_tracing_processes WHERE pid = pg_backend_pid())),
-	'off false false 0 0',
+	'off false false 0 0 false',
 	'after wt_disable() timing is off again and the module still has nothing');
 is(footprint(), $before, 'the footprint is still unchanged');
 $s->quit;
+
+# The custom statistics kind exists only if capture was on when the library
+# was loaded: asked of core's kind table, in builds that have the test entry
+# point.
+SKIP:
+{
+	skip 'test entry points exist only in assert-enabled builds', 1
+	  unless check_pg_config('#define USE_ASSERT_CHECKING 1');
+
+	$node->safe_psql('postgres',
+		q(CREATE FUNCTION pwet_test_kind_registered() RETURNS bool
+		  AS 'pg_wait_event_tracing', 'pwet_test_kind_registered' LANGUAGE C));
+	is($node->safe_psql('postgres', 'SELECT pwet_test_kind_registered()'),
+		'f', 'with capture off at start the custom statistics kind is not registered');
+}
 
 $node->stop;
 done_testing();

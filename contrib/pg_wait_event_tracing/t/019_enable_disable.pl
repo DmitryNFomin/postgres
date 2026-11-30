@@ -5,7 +5,10 @@
 # The state of the calling session is read from the process view, which
 # reports its live state: level, whether the consumer is registered,
 # whether a local wait event buffer exists, installed hooks (none yet) and
-# whether a capture change is waiting for a safe point.  What is covered:
+# whether a capture change is waiting for a safe point and whether the
+# transaction callback is registered (always false after an off).  The server
+# starts with capture off, so the module has no custom statistics kind here.
+# What is covered:
 #
 #  - off, stats and trace round trips by SET, 100 times, and by configuration
 #    reload, with the same state after every step and no hooks left behind;
@@ -13,7 +16,12 @@
 #    with interrupts held and can only mark the change pending; it completes
 #    at the next transaction end;
 #  - SET LOCAL stats; COMMIT; SET stats: the second SET must leave the
-#    session registered, however the pending "off" of the commit completed;
+#    session registered, both when the SET overtakes the pending "off" of the
+#    commit (one query, nothing in between) and when the commit completed it
+#    first;
+#  - a connection made after a reload from off to stats captures from its
+#    start-up transaction, one made after the reload back to off has no
+#    transaction callback;
 #  - a SET inside a transaction block takes effect at once, synchronously;
 #  - the memory of the session is stable across the round trips.
 
@@ -40,10 +48,11 @@ my $S = $node->background_psql('postgres');
 # level / registered / timing buffer / hooks / pending / failed
 my $STATE = q(SELECT level || ' ' || registered || ' ' || timing_enabled
 	|| ' ' || hooks || ' ' || pending || ' ' || reconcile_failed
+	|| ' ' || xact_callback
 	FROM pg_wait_event_tracing_processes WHERE pid = pg_backend_pid());
-my $OFF = 'off false false 0 false false';
-my $STATS = 'stats true true 0 false false';
-my $TRACE = 'trace true true 0 false false';
+my $OFF = 'off false false 0 false false false';
+my $STATS = 'stats true true 0 false false true';
+my $TRACE = 'trace true true 0 false false true';
 
 sub state { return $S->query_safe($STATE); }
 
@@ -104,7 +113,7 @@ cmp_ok($mem_after - $mem_before, '<', 16 * 1024,
 # SET LOCAL then ROLLBACK: the revert at abort runs the assign hook with
 # interrupts held, so it is only marked pending; the end of the next
 # statement completes it.
-my $pending_stats = 'stats true true 0 true false';
+my $pending_stats = 'stats true true 0 true false true';
 is($S->query_safe(
 	"BEGIN; SET LOCAL pg_wait_event_tracing.capture = stats; $STATE; ROLLBACK; $STATE;"),
 	"$STATS\n$pending_stats",
@@ -115,18 +124,22 @@ is(state(), $OFF, '...and completes at the end of the next statement');
 # SET LOCAL then COMMIT: same.
 is($S->query_safe(
 	"BEGIN; SET LOCAL pg_wait_event_tracing.capture = trace; $STATE; COMMIT; $STATE;"),
-	"$TRACE\ntrace true true 0 true false",
+	"$TRACE\ntrace true true 0 true false true",
 	'SET LOCAL trace takes effect at once; after COMMIT the change to off is pending'
 );
 is(state(), $OFF, '...and completes at the end of the next statement');
 
 # The regression case of the simplified off path: the pending "off" of the
 # commit is overtaken by a SET to the very level the session had inside the
-# block, before anything could complete it.  The session must end up
+# block, before anything could complete it.  Nothing may sit between the
+# COMMIT and the SET: a statement of its own would run a PRE_COMMIT and
+# complete the pending "off" first.  The SET then runs its assign hook at a
+# safe point in its own transaction, before that transaction's PRE_COMMIT,
+# while the commit's revert to off is still pending.  The session must end up
 # registered and enabled, with nothing pending.
 is($S->query_safe(
-	"BEGIN; SET LOCAL pg_wait_event_tracing.capture = stats; COMMIT; $STATE; SET pg_wait_event_tracing.capture = stats; $STATE;"),
-	"$pending_stats\n$STATS",
+	"BEGIN; SET LOCAL pg_wait_event_tracing.capture = stats; COMMIT; SET pg_wait_event_tracing.capture = stats; $STATE;"),
+	$STATS,
 	'SET LOCAL stats; COMMIT; SET stats leaves the session registered');
 $S->query_safe('SET pg_wait_event_tracing.capture = off');
 is(state(), $OFF, '...and a SET off then turns it off');
@@ -144,7 +157,7 @@ $S->query_safe('SET pg_wait_event_tracing.capture = off');
 $S->query_safe('SET pg_wait_event_tracing.capture = stats');
 is($S->query_safe(
 	"BEGIN; SET LOCAL pg_wait_event_tracing.capture = off; $STATE; COMMIT; $STATE;"),
-	"$OFF\noff false false 0 true false",
+	"$OFF\noff false false 0 true false true",
 	'SET LOCAL off inside a block switches off; the revert to stats is pending after COMMIT'
 );
 is(state(), $STATS, '...and completes at the end of the next statement');
@@ -157,7 +170,7 @@ my $F = $node->background_psql('postgres', on_error_stop => 0);
 $F->query_safe('SET pg_wait_event_tracing.capture = stats');
 $F->query('BEGIN; SET pg_wait_event_tracing.capture = off; SELECT 1/0;');
 like($F->{stderr}, qr/division by zero/, 'the transaction failed');
-is($F->query("ROLLBACK; $STATE;"), 'off false false 0 true false',
+is($F->query("ROLLBACK; $STATE;"), 'off false false 0 true false true',
 	'after the abort the restore of stats is pending');
 is($F->query($STATE), $STATS,
 	'a SET undone by an abort restores the previous level');
@@ -177,7 +190,7 @@ sub wait_level
 {
 	my ($want) = @_;
 	my $got = '';
-	for (my $i = 0; $i < 200; $i++)
+	for (my $i = 0; $i < 20 * $PostgreSQL::Test::Utils::timeout_default; $i++)
 	{
 		$got = state();
 		return $got if $got eq $want;
@@ -200,6 +213,47 @@ foreach my $i (1 .. 20)
 	  if $i <= 2 || $i == 20;
 	wait_level($OFF);
 }
+$node->safe_psql('postgres', 'ALTER SYSTEM RESET pg_wait_event_tracing.capture');
+$node->reload;
+
+# A connection made after the postmaster applied a reload.  The server was
+# started with capture off, so there is no start hook for a new process: the
+# postmaster registers the transaction callback when the setting is changed
+# to a level that is on, the forked backend inherits it with the pending
+# change, and completes the change in the commit of its start-up
+# transaction, before its first statement runs.  After the reload back to
+# off the postmaster removes the callback again, so a new connection has none.
+# Each probe is a new connection; the first one that sees the new setting
+# must already be in the new state.
+my $NEWSTATE = q(SELECT current_setting('pg_wait_event_tracing.capture')
+	|| ' ' || level || ' ' || registered || ' ' || timing_enabled
+	|| ' ' || pending || ' ' || xact_callback
+	FROM pg_wait_event_tracing_processes WHERE pid = pg_backend_pid());
+sub first_connection_seeing
+{
+	my ($setting) = @_;
+	my $got = '';
+	for (my $i = 0; $i < 20 * $PostgreSQL::Test::Utils::timeout_default; $i++)
+	{
+		$got = $node->safe_psql('postgres', $NEWSTATE);
+		return $got if $got =~ /^$setting /;
+		usleep(50_000);
+	}
+	return $got;
+}
+$node->safe_psql('postgres',
+	"ALTER SYSTEM SET pg_wait_event_tracing.capture = 'stats'; SELECT pg_reload_conf();");
+is(first_connection_seeing('stats'), 'stats stats true true false true',
+	'a new connection after a reload to stats is capturing before its first statement');
+is($node->safe_psql('postgres',
+		"SELECT pg_sleep(0.01) \\gset\n"
+		  . "SELECT sum(calls) >= 1 FROM pg_stat_get_wait_event_timing(pg_backend_pid())"
+		  . " WHERE wait_event = 'PgSleep'"),
+	't', '...and records its waits');
+$node->safe_psql('postgres',
+	"ALTER SYSTEM SET pg_wait_event_tracing.capture = 'off'; SELECT pg_reload_conf();");
+is(first_connection_seeing('off'), 'off off false false false false',
+	'a new connection after the reload back to off has nothing registered, no callback');
 $node->safe_psql('postgres', 'ALTER SYSTEM RESET pg_wait_event_tracing.capture');
 $node->reload;
 

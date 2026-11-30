@@ -172,7 +172,8 @@ SET ROLE regress_pwet_nobody;
 SELECT pg_wait_event_tracing_bench_drain(16, 1);
 RESET ROLE;
 DROP ROLE regress_pwet_nobody;
-SELECT pg_wait_event_tracing_bench_drain(1536, 2) > 0 AS bench_runs;
+SELECT fixed_ns_per_record > 0 AND random_ns_per_record > 0 AS bench_runs
+  FROM pg_wait_event_tracing_bench_drain(1536, 2);
 
 --
 -- Per-class capacity.  Every class pg_wait_events knows about must have a

@@ -6,7 +6,9 @@
 # statement.  The module does that from the init_backend_cb of its
 # cumulative-statistics kind, which every process runs at start, and from
 # the assign hook of the capture setting, which an auxiliary process runs
-# when it handles a configuration reload.  What each process has done is
+# when it handles a configuration reload.  A server that starts with capture
+# off registers no such kind (so that statistics flushes stay untouched) and
+# relies on the reload alone.  What each process has done is
 # read back from the process view pg_wait_event_tracing_processes.
 #
 #  - capture configured at server start: every server-side process is
@@ -53,6 +55,20 @@ debug_parallel_query = off
 $node1->start;
 
 $node1->safe_psql('postgres', 'CREATE EXTENSION pg_wait_event_tracing');
+
+# With capture configured at start the custom statistics kind exists: it is
+# the start hook of every process (assert builds can ask core's kind table).
+SKIP:
+{
+	skip 'test entry points exist only in assert-enabled builds', 1
+	  unless check_pg_config('#define USE_ASSERT_CHECKING 1');
+
+	$node1->safe_psql('postgres',
+		q(CREATE FUNCTION pwet_test_kind_registered() RETURNS bool
+		  AS 'pg_wait_event_tracing', 'pwet_test_kind_registered' LANGUAGE C));
+	is($node1->safe_psql('postgres', 'SELECT pwet_test_kind_registered()'),
+		't', 'with capture on at start the custom statistics kind is registered');
+}
 
 # A little write activity, plus an explicit checkpoint, gives the
 # checkpointer, background writer and WAL writer something to do promptly

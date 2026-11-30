@@ -153,6 +153,7 @@ LANGUAGE C VOLATILE PARALLEL RESTRICTED;
 --   reconcile_failed the last attempt to change the capture state failed
 --                    and the process was left at off
 --   pending          a capture change is waiting for a safe point
+--   xact_callback    the transaction callback is registered in the process
 CREATE FUNCTION pg_wait_event_tracing_get_processes(
     OUT pid integer,
     OUT backend_type text,
@@ -166,7 +167,8 @@ CREATE FUNCTION pg_wait_event_tracing_get_processes(
     OUT dropped bigint,
     OUT markers_dropped bigint,
     OUT reconcile_failed boolean,
-    OUT pending boolean)
+    OUT pending boolean,
+    OUT xact_callback boolean)
 RETURNS SETOF record
 AS 'MODULE_PATHNAME', 'pg_wait_event_tracing_get_processes'
 LANGUAGE C VOLATILE PARALLEL RESTRICTED;
@@ -178,13 +180,18 @@ GRANT SELECT ON pg_wait_event_tracing_processes TO pg_read_all_stats;
 REVOKE EXECUTE ON FUNCTION pg_wait_event_tracing_get_processes() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION pg_wait_event_tracing_get_processes() TO pg_read_all_stats;
 
--- Microbenchmark of the stats drain callback: nanoseconds per record for a
--- synthetic batch of n records fed k times to the callback on a private
--- payload.  Superuser only.
+-- Microbenchmark of the stats drain callback: nanoseconds per record for
+-- synthetic batches of n records fed k times to the callback on a private
+-- payload.  fixed_ns_per_record repeats one batch with a regular pattern (a
+-- lower bound: the branch predictor learns it); random_ns_per_record cycles
+-- 64 distinct batches of random events, tranches and log-uniform durations,
+-- and is the figure the design gate is judged on.  Superuser only.
 CREATE FUNCTION pg_wait_event_tracing_bench_drain(
     n int4,
-    k int4 DEFAULT 200)
-RETURNS float8
+    k int4 DEFAULT 200,
+    OUT fixed_ns_per_record float8,
+    OUT random_ns_per_record float8)
+RETURNS record
 AS 'MODULE_PATHNAME', 'pg_wait_event_tracing_bench_drain'
 LANGUAGE C VOLATILE;
 REVOKE EXECUTE ON FUNCTION pg_wait_event_tracing_bench_drain(int4, int4) FROM PUBLIC;
