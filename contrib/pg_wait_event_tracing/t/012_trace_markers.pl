@@ -119,6 +119,17 @@ use PostgreSQL::Test::Utils;
 use Test::More;
 use Time::HiRes qw(usleep);
 
+# Close a BackgroundPsql session and forget that it needs a probe: its
+# ProcNumber can be reused by a later session (a worker, a protocol
+# connection), and probe() would drive the dead psql.  Its ring stays
+# readable as it was.
+sub quit_s
+{
+	my ($s) = @_;
+	$s->{pwet_dirty} = 0;
+	$s->quit;
+}
+
 my $node = PostgreSQL::Test::Cluster->new('main');
 my $raw = $node;
 $node->init;
@@ -159,7 +170,7 @@ like($markers_a, qr/(^|,)Idle(,|$)/,
 	'a real client-side pause between two statements produces an Idle marker'
 );
 
-$psql->quit;
+quit_s($psql);
 
 # Everything runs as -c arguments, never a piped script (see the file
 # header for why the latter cannot be mixed with -c at all).  Multiple
@@ -276,7 +287,7 @@ is($depth, '0',
 	"a normal statement's ExecStart depth is back at 0 after the aborted CALL"
 );
 
-$psql2->quit;
+quit_s($psql2);
 
 # ---------------------------------------------------------------------
 # Helpers for (c)-(f): another session reads the ring of the session under
@@ -622,7 +633,7 @@ foreach my $case ([ 'CALL pwet_trace_caught();', 'a CALL that caught an executio
 	));
 	is($depth, '0', "$name, then SELECT in the same transaction: depth 0");
 }
-$psql3->quit;
+quit_s($psql3);
 
 # ---------------------------------------------------------------------
 # (e) termination inside a CALL, after a temporary table was committed
@@ -655,7 +666,7 @@ rpoll('postgres',
   or die "backend $pid4 did not exit";
 # psql has lost its connection; quit() can fail on the dead pipe.  Say so
 # instead of hiding it.
-eval { $psql4->quit; 1 } or note("quit of the terminated session: $@");
+eval { quit_s($psql4); 1 } or note("quit of the terminated session: $@");
 # the session is gone: nothing to probe, its ring was orphaned complete
 $SESS{$pn4}{pwet_dirty} = 0;
 $PROBE_AT{$pn4} = '9223372036854775807';
@@ -703,7 +714,7 @@ $psql5->query_safe('SET debug_parallel_query = on;');
 like($psql5->query_safe('EXPLAIN (COSTS OFF) SELECT pwet_trace_show();'),
 	qr/Gather/, 'the function runs under a Gather');
 $psql5->query_safe('SELECT pwet_trace_show();');
-$psql5->quit;
+quit_s($psql5);
 
 # the worker's ring: a ring of another process that saw the SHOW
 my $worker_rings = qq(
@@ -804,7 +815,7 @@ is( rsql(
 	$copy_qs,
 	'the trigger\'s sleep is in the COPY\'s bucket')
   or diag(raw_sleeps($pn6, $mark));
-$psql6->quit;
+quit_s($psql6);
 
 # ---------------------------------------------------------------------
 # (h) cursors: an executor that outlives the statement that started it
@@ -890,6 +901,8 @@ check_sleep_bucket(
 	  . "SELECT pwet_trace_sleepy(i) FROM generate_series(1, 2) i;\n"
 	  . "COMMIT;",
 	4, 2, 'WITH HOLD cursor materialized at commit, drain_at_idle on');
+# (coverage only: the ring order is the same whether or not the drain ran in
+# the commit, so nothing here can show that the in-commit drain happened)
 run_sql($psql7, 'CLOSE pwet_trace_hc3;');
 run_sql($psql7, 'SET pg_wait_event_tracing.drain_at_idle = off;');
 
@@ -1025,7 +1038,7 @@ wait_for_marker($pn7, 'Idle', $mark);
 is(last_exec_depth($pn7, $mark), '0',
 	'a caught error in ExecutorStart (initial pruning) leaves depth 0');
 run_sql($psql7, 'RESET ROLE;');
-$psql7->quit;
+quit_s($psql7);
 
 # Errors in ExecutorStart in a session that does not trace when the error
 # happens, and inside savepoints and nested EXCEPTION blocks.
@@ -1098,7 +1111,7 @@ run_sql($psql9, 'SELECT 3;');
 wait_for_marker($pn9, 'Idle', $mark);
 is(last_exec_depth($pn9, $mark), '0', '...and the next query at depth 0');
 run_sql($psql9, 'RESET ROLE;');
-$psql9->quit;
+quit_s($psql9);
 
 # A fresh connection whose first executor call happens inside an open
 # savepoint (nothing has run an executor in that backend before) and
@@ -1135,7 +1148,7 @@ is( rsql(
 	)),
 	'3:0',
 	'fresh connection: every ExecStart, after the failure too, is at depth 0');
-$psql10->quit;
+quit_s($psql10);
 
 # PL/Perl's return_next catches the error of a domain CHECK that fails in
 # ExecutorStart (a SQL function reading a table the role may not read) and
@@ -1180,7 +1193,7 @@ $body$;
 		'1',
 		'PL/Perl: the SPI query after the caught error is at depth 1')
 	  or diag(raw_sleeps($pn11, $mark));
-	$psql11->quit;
+	quit_s($psql11);
 }
 
 # A session that speaks the protocol itself (psql cannot send an Execute
@@ -1490,7 +1503,7 @@ unlike($mk, qr/^(?:[A-Za-z]+:[1-9][0-9]*,)+ExecEnd:0,/,
 like($mk, qr/UtilityStart:0,UtilityEnd:0,.*ExecEnd:0,.*QueryStart:0,ExecStart:0,ExecEnd:0,/,
 	'switch inside a function: its SHOW is at depth 0, the next statement at depth 0'
 );
-$sk->quit;
+quit_s($sk);
 
 # B1 (the review of the trace level): off from trace inside a block, then a
 # further statement in the block.  The deferred unhook is completed by the
@@ -1504,7 +1517,7 @@ is( $sk->query_safe(
 	'switch to off inside a block: hooks and callback are gone after the COMMIT (B1)'
 );
 is($sk->query_safe($KSTATE), 'off 0 false false', '...and after one more statement');
-$sk->quit;
+quit_s($sk);
 
 # M4: off and on again inside one statement leaves nothing pending.
 ($sk, $pnk) = off_session();
@@ -1513,7 +1526,7 @@ is( $sk->query_safe(
 		"SELECT pwet_trace_offon();\n$KSTATE;"),
 	"1\ntrace 127 false true",
 	'off and on inside one statement: no reconcile left pending (M4)');
-$sk->quit;
+quit_s($sk);
 
 # Switched on inside a CALL, between two COMMITs.  CHANGED: the CALL's own
 # utility frame was never pushed, so the COMMIT inside it is at depth 0 and
@@ -1529,7 +1542,7 @@ is(depths_of($pnk, @txn), 'TxnCommit:0,TxnCommit:0',
 );
 is(depths_of($pnk, 'ExecStart'), 'ExecStart:0,ExecStart:0,ExecStart:1',
 	'switch inside a CALL: executor depths of the statements after it');
-$sk->quit;
+quit_s($sk);
 
 # Switched on in a transaction block after a statement failed in
 # ExecutorStart inside a savepoint (capture still off then): unchanged.
@@ -1545,7 +1558,7 @@ like(
 wait_for_marker($pnk, 'Idle', -1);
 is(depths_of($pnk, 'ExecStart'), 'ExecStart:0,ExecStart:0',
 	'switch after a failed statement in a savepoint: both SELECTs at depth 0');
-$sk->quit;
+quit_s($sk);
 
 # Switched on after a WITH HOLD cursor was declared: its function's SQL,
 # run at COMMIT through the hooks that the switch installed, is nested and
@@ -1582,7 +1595,7 @@ is( rsql(
 	'switch with a WITH HOLD cursor open: its sleeps are in COMMIT\'s bucket')
   or diag(raw_sleeps($pnk, -1));
 run_sql($sk, 'CLOSE pwet_trace_hc2;');
-$sk->quit;
+quit_s($sk);
 
 # Switched on inside a utility statement that then fails: that statement
 # wrote no UtilityStart, so it gets no UtilityEnd on error either (it does
@@ -1639,7 +1652,7 @@ is( rsql(
 	$fail_want,
 	'switch inside a failing utility statement: the SELECT\'s sleep is its own')
   or diag(raw_sleeps($pnk, $mku));
-$sk->quit;
+quit_s($sk);
 
 # Switched off and on again inside a function (the session is at trace when
 # the SELECT starts, so its frames exist).  UNCHANGED, against the design's
@@ -1657,7 +1670,7 @@ like($mk, qr/^(?:[A-Za-z]+:[1-9][0-9]*,)+ExecEnd:0,/,
   or diag($mk);
 like($mk, qr/ExecStart:1,.*UtilityStart:1,UtilityEnd:1,.*ExecEnd:0,.*ExecStart:0,/,
 	'off and on inside a function: nested at 1, the next statement at 0');
-$sk->quit;
+quit_s($sk);
 
 # An error caught with capture off, then capture on: in a separate
 # statement (unchanged), and inside the same function (CHANGED).
@@ -1669,7 +1682,7 @@ run_sql($sk, "SET pg_wait_event_tracing.capture = trace;\n"
 wait_for_marker($pnk, 'Idle', -1);
 is(depths_of($pnk, 'ExecStart'), 'ExecStart:0,ExecStart:1',
 	'caught error with capture off, then on: depths 0 and 1');
-$sk->quit;
+quit_s($sk);
 
 ($sk, $pnk) = off_session();
 is(run_sql($sk, "SELECT pwet_trace_catch_then_on();\nSELECT pwet_trace_sleepy(1);"),
@@ -1677,7 +1690,7 @@ is(run_sql($sk, "SELECT pwet_trace_catch_then_on();\nSELECT pwet_trace_sleepy(1)
 wait_for_marker($pnk, 'Idle', -1);
 is(depths_of($pnk, 'ExecStart'), 'ExecStart:0,ExecStart:0,ExecStart:1',
 	'caught error, then on inside the function: CHANGED, depths 0, then 0 and 1');
-$sk->quit;
+quit_s($sk);
 
 # PL/Perl's return_next() catches the error without a rollback while
 # capture is off; the function then switches capture on (as the PL/pgSQL
@@ -1708,7 +1721,7 @@ $body$;
 	is(depths_of($pnk, 'ExecStart'), 'ExecStart:0,ExecStart:0,ExecStart:1',
 		'PL/Perl, caught with capture off, then on: CHANGED like its PL/pgSQL counterpart'
 	);
-	$sk->quit;
+	quit_s($sk);
 }
 
 # Switched on between two Executes of a suspended portal, from another

@@ -203,14 +203,33 @@ is( $node->safe_psql(
 # ---------------------------------------------------------------------
 # Invariant on the quiet session B: no wait lost or counted twice.
 # ---------------------------------------------------------------------
+# The ring of an idle session can change with no client activity: a backend
+# whose stats flush was deferred wakes up PGSTAT_IDLE_INTERVAL (10 s) later,
+# which ends its ClientRead wait, writes a record and drains.  Two reads of
+# the ring in one statement can straddle that (v17 had the same race).  So,
+# as 016's check_conservation() does (a copy: the two files share no module,
+# as with idle_condition): count before and after, retry until equal, then
+# compare with the sum.
 sync_b();
-is( $node->safe_psql(
-		'postgres', qq(
-		SELECT (SELECT sum(calls) FROM pg_wait_event_trace_by_statement($b_pn))
-		     = (SELECT count(*) FROM pg_get_wait_event_trace($b_pn)
-		        WHERE wait_event_type <> 'Query');
-	)),
-	't',
+sub check_conservation
+{
+	my ($pn, $name) = @_;
+	my $count_sql = qq(SELECT count(*) FROM pg_get_wait_event_trace($pn)
+	                   WHERE wait_event_type <> 'Query';);
+	my ($before, $sum, $after);
+	foreach my $try (1 .. 50)
+	{
+		$before = $node->safe_psql('postgres', $count_sql);
+		$sum = $node->safe_psql('postgres',
+			"SELECT sum(calls) FROM pg_wait_event_trace_by_statement($pn);");
+		$after = $node->safe_psql('postgres', $count_sql);
+		last if $before == $after;
+		usleep(100_000);
+	}
+	is($before, $after, "$name: the ring did not change while it was read");
+	is($sum, $before, $name);
+}
+check_conservation($b_pn,
 	'sum(calls) equals the number of non-marker records of the ring');
 
 $psql_a->quit;

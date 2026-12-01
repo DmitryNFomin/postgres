@@ -320,7 +320,7 @@ $S->quit;
 # ---------------------------------------------------------------------
 SKIP:
 {
-	skip 'test entry points exist only in assert-enabled builds', 21
+	skip 'test entry points exist only in assert-enabled builds', 22
 	  unless check_pg_config('#define USE_ASSERT_CHECKING 1');
 
 	my $dpoint = 'pg-wait-event-tracing-drain-error';
@@ -464,7 +464,7 @@ SKIP:
 	my ($dout, $derr);
 	IPC::Run::run(
 		[
-			'psql', '-X', '-q', '-d', $node->connstr('postgres'), '-c',
+			'psql', '-X', '-q', '-d', $node->connstr('postgres') . ' application_name=pwet_d', '-c',
 			qq(SET pg_wait_event_tracing.capture = trace;
 			   SET pg_wait_event_tracing.drain_at_idle = on;
 			   DO \$\$ BEGIN
@@ -481,13 +481,19 @@ SKIP:
 		'(d) the error of the failing utility statement reaches the client');
 	unlike($derr, qr/injection point/,
 		'(d) ...and not the consumer\'s: the catch does not drain');
+	# PGAPPNAME is set to the script name for every psql, so the session has
+	# its own name; the exit drain failing is the positive proof that the exit
+	# path ran with records in the buffer
+	ok( $node->wait_for_log(
+			qr/FATAL:  error triggered for injection point \Q$dpoint\E/,
+			$doffset),
+		'(d) the final drain of the session failed (FATAL at exit)');
 	ok( $node->poll_query_until(
 			'postgres',
-			"SELECT count(*) = 0 FROM pg_stat_activity WHERE application_name = 'psql'"
+			"SELECT count(*) = 0 FROM pg_stat_activity WHERE application_name = 'pwet_d'"
 		),
 		'(d) the backend is gone');
 	# a logged FATAL from the exit drain is allowed; a crash is not
-	sleep(2);
 	ok( !(slurp_file($node->logfile, $doffset) =~
 		  /TRAP|terminated by signal|all server processes terminated/),
 		'(d) no crash and no restart at the exit of the session');
