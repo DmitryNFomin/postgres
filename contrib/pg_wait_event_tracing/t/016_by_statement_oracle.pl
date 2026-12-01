@@ -290,6 +290,9 @@ sub wait_for_b_blocked
 # blocks can already be in the socket buffer when B finishes the previous one:
 # B then never waits, writes no Idle, and what the request does lands in the
 # bucket of the previous statement.
+# The same helper is in 012_trace_markers.pl, kept as a copy: a shared module
+# under t/ would need a "use lib" path that differs between the make and the
+# meson runs, which is more than the helper is worth.
 sub idle_condition
 {
 	my ($kind) = @_;

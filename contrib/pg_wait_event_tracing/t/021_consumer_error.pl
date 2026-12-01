@@ -34,9 +34,15 @@
 #    with FATAL "terminating connection because protocol synchronization was
 #    lost" (core-followups.md), the server neither crashes nor restarts, and a
 #    new session works;
-#  - (b) mid-statement: the same error inside a statement fails the
-#    statement, the session goes on, and a later pg_cancel_backend() of a
-#    pg_sleep works, which shows that the hold-off counts are sane.
+#  - (b) mid-statement, from a drain that ProcessInterrupts() serves (a burst
+#    above the high-water mark, a huge drain interval): the injected error
+#    fails the statement, nothing is left pending, the session goes on, and a
+#    later pg_cancel_backend() of a pg_sleep works, which shows that the
+#    hold-off counts are sane; the same through the explicit drain of a SQL
+#    reader (c);
+#  - (d) a failing utility statement at trace with drain_at_idle: the catch
+#    of the ProcessUtility hook must not drain, so the original error
+#    reaches the client.
 #
 # Both need the assert-build test entry points (the drain interval is set
 # from SQL by one of them).
@@ -314,7 +320,7 @@ $S->quit;
 # ---------------------------------------------------------------------
 SKIP:
 {
-	skip 'test entry points exist only in assert-enabled builds', 8
+	skip 'test entry points exist only in assert-enabled builds', 20
 	  unless check_pg_config('#define USE_ASSERT_CHECKING 1');
 
 	my $dpoint = 'pg-wait-event-tracing-drain-error';
@@ -371,13 +377,61 @@ SKIP:
 	ok(!$node->log_contains(qr/was terminated by signal|server process .* exited|all server processes terminated/),
 		'(a) no crash and no restart');
 
-	# (b) Mid-statement, through the module's own explicit drain (a SQL reader
-	# drains its session's buffer first).  The interval is kept huge, so that
-	# no time-based request is raised afterwards: an error escaping a drain
-	# that ProcessInterrupts() serves leaves the request pending, and the idle
-	# read after the failed statement would end the session as in (a).
+	# (b) Mid-statement, from a drain that ProcessInterrupts() serves: the
+	# case the hold-off counters are at stake in.  The drain interval is
+	# huge, so that only the high-water trigger raises a request: a burst of
+	# 1600 waits (test_wait_totals_emit_burst(), no interrupt check in it)
+	# passes three quarters of the 2048-record buffer, and the CHECK_FOR_
+	# INTERRUPTS() of the pg_sleep(0) after it in the same target list serves
+	# the request, in the middle of the statement.  The injected error fails
+	# the statement; core empties the buffer and has no request pending, the
+	# session carries on (a request left pending would be served by the
+	# next idle read and end the session as in (a)), and a later
+	# pg_cancel_backend() of a pg_sleep works.  At both levels that run the
+	# callback with a ring or without.
+	$node->safe_psql('postgres', 'CREATE EXTENSION test_wait_totals');
+	foreach my $level ('stats', 'trace')
+	{
+		my $T = $node->background_psql('postgres', on_error_stop => 0);
+		# (with drain_at_idle every commit puts the default interval back)
+		$T->query_safe('SET pg_wait_event_tracing.drain_at_idle = off');
+		$T->query_safe("SET pg_wait_event_tracing.capture = $level");
+		$T->query_safe('SELECT pwet_test_set_interval(3600000000000)');
+		$node->safe_psql('postgres',
+			"SELECT injection_points_attach('$dpoint', 'error')");
+		$T->query_safe('SELECT pwet_test_load_drain_error()');
+		$T->query('SELECT test_wait_totals_emit_burst(1600), pg_sleep(0)');
+		like($T->{stderr}, qr/error triggered for injection point \Q$dpoint\E/,
+			"(b) $level: the error of a drain served by ProcessInterrupts() fails the statement"
+		);
+		$T->{stderr} = '';
+		$node->safe_psql('postgres',
+			"SELECT injection_points_detach('$dpoint')");
+
+		# The point is still cached in the session (a cached point keeps
+		# firing after a detach): had the request stayed pending, this read
+		# would end the session.
+		is($T->query('SELECT 42'), '42',
+			"(b) $level: no request is left pending, the session carries on");
+		is($T->{stderr}, '', "(b) $level: and nothing failed in between");
+
+		# Loading again refreshes the cache and finds the point detached.  The
+		# failed batch was discarded: its 1600 waits were never accounted.
+		$T->query_safe('SELECT pwet_test_load_drain_error()');
+		is( $T->query_safe(
+				q(SELECT coalesce(sum(calls), 0)
+				  FROM pg_stat_get_wait_event_timing(pg_backend_pid())
+				  WHERE wait_event = 'TestWaitTotals')),
+			'0',
+			"(b) $level: the buffer was emptied, the failed batch is not accounted");
+		ok(cancel_works($T),
+			"(b) $level: a later pg_cancel_backend() of a pg_sleep works");
+		$T->quit;
+	}
+
+	# (c) The same error from the module's own explicit drain (a SQL reader
+	# drains its session's buffer first).
 	my $T = $node->background_psql('postgres', on_error_stop => 0);
-	# (with drain_at_idle every commit puts the default interval back)
 	$T->query_safe('SET pg_wait_event_tracing.drain_at_idle = off');
 	$T->query_safe('SET pg_wait_event_tracing.capture = stats');
 	$T->query_safe('SELECT pwet_test_set_interval(3600000000000)');
@@ -386,13 +440,43 @@ SKIP:
 	$T->query_safe('SELECT pwet_test_load_drain_error()');
 	$T->query('SELECT count(*) FROM pg_stat_get_wait_event_timing(pg_backend_pid())');
 	like($T->{stderr}, qr/error triggered for injection point \Q$dpoint\E/,
-		'(b) the injected error fails the statement');
+		'(c) the error of the explicit drain fails the statement');
 	$T->{stderr} = '';
 	$node->safe_psql('postgres',
 		"SELECT injection_points_detach('$dpoint')");
-	is($T->query('SELECT 42'), '42', '(b) the session carries on');
-	ok(cancel_works($T), '(b) a later pg_cancel_backend() of a pg_sleep works');
+	is($T->query('SELECT 42'), '42', '(c) the session carries on');
+	ok(cancel_works($T), '(c) a later pg_cancel_backend() of a pg_sleep works');
 	$T->quit;
+
+	# (d) M1: a failing top-level utility statement at trace with
+	# drain_at_idle on.  The catch of the ProcessUtility hook queues UtilityEnd
+	# and must not drain: the error that is in flight reaches the client, not
+	# the consumer's.  The failing statement is a DO block that arms the point
+	# itself (its own statements are nested, so no hook drains before it
+	# fails), then raises; the buffer holds the waits that ended since the
+	# last drain (the arrival of the statement at least).  One message, whose
+	# session ends with the error (the cached point would fail every later
+	# drain of it).
+	my ($dout, $derr);
+	IPC::Run::run(
+		[
+			'psql', '-X', '-q', '-d', $node->connstr('postgres'), '-c',
+			qq(SET pg_wait_event_tracing.capture = trace;
+			   SET pg_wait_event_tracing.drain_at_idle = on;
+			   DO \$\$ BEGIN
+			       PERFORM pwet_test_set_interval(3600000000000);
+			       PERFORM injection_points_attach('$dpoint', 'error');
+			       PERFORM pwet_test_load_drain_error();
+			       RAISE EXCEPTION 'the original error';
+			   END \$\$;)
+		],
+		'>', \$dout, '2>', \$derr);
+	$node->safe_psql('postgres', "SELECT injection_points_detach('$dpoint')");
+	like($derr, qr/the original error/,
+		'(d) the error of the failing utility statement reaches the client');
+	unlike($derr, qr/injection point/,
+		'(d) ...and not the consumer\'s: the catch does not drain');
+	is($node->safe_psql('postgres', 'SELECT 1'), '1', '(d) the server is up');
 }
 
 $node->stop;

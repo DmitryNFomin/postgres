@@ -1,7 +1,8 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
-# STATUS on the drain-callback API: sections (a)-(f) below are ported (see the
-# probe helpers); (g)-(m) are listed at the end as not ported yet.
+# STATUS on the drain-callback API: sections (a)-(i) and (k) below are ported
+# (see the probe helpers); (j), (l), (m) and the PL/Python part of (k) are
+# listed at the end as not ported yet (C4).
 #
 # pg_wait_event_tracing: two marker-set corners the module's own regress
 # test (sql/pg_wait_event_tracing_trace.sql) deliberately does not cover,
@@ -284,6 +285,9 @@ $psql2->quit;
 # an empty transaction and so writes a TxnCommit of its own.
 my $run_cnt = 0;
 
+# (A reimplementation of part of BackgroundPsql::query_until(), kept because
+# it waits for the token on both stdout and stderr, and query_until() only on
+# stdout, so that a statement's error text is complete when it returns.)
 sub run_sql
 {
 	my ($s, $sql) = @_;
@@ -400,6 +404,9 @@ sub rpoll
 	return $raw->poll_query_until($db, ring_sql($sql), @rest);
 }
 
+# The same eight lines are in 016_by_statement_oracle.pl, kept as a copy: a
+# shared module under t/ would need a "use lib" path that differs between the
+# make and the meson runs, which is more than the helper is worth.
 sub idle_condition
 {
 	my ($kind) = @_;
@@ -715,15 +722,1021 @@ unlike($wmarkers, qr/Idle|TxnCommit:[1-9]|TxnAbort:[1-9]/,
   or diag($wmarkers);
 
 # ---------------------------------------------------------------------
-# Not ported yet: v17 sections (g) COPY FROM STDIN with a trigger, (h) cursors,
-# (i) a suspended portal, (j) a schema off the search path, (k) capture
-# switched in the middle of things (with the change list of the design, 8.2),
-# (l) the silent frame callback, (m) parallel query at trace.  Each of them
-# polls another session's ring for a marker while that session is idle or
-# blocked mid-statement, which cannot be seen on this API before the session
-# drains; the probe helpers above (wait_idle(), probe(), markers_after() and
-# the rewriting of ring reads in rsql()) are what they need, one case at a
-# time.  See consumer-c3-report.md.
+# (g) COPY FROM STDIN with a trigger, data in two chunks
+# ---------------------------------------------------------------------
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE pwet_trace_copy (a int);
+CREATE SEQUENCE pwet_trace_copy_seq;
+CREATE FUNCTION pwet_trace_copy_trg() RETURNS trigger
+LANGUAGE plpgsql AS $body$
+BEGIN
+    PERFORM nextval('pwet_trace_copy_seq');
+    PERFORM pg_sleep(0.1);
+    RETURN NEW;
+END
+$body$;
+CREATE TRIGGER pwet_trace_copy_trg BEFORE INSERT ON pwet_trace_copy
+    FOR EACH ROW WHEN (NEW.a = 1) EXECUTE FUNCTION pwet_trace_copy_trg();
+));
+my $psql6 = $node->background_psql('postgres');
+$psql6->query_safe('SET pg_wait_event_tracing.capture = trace;');
+my ($pid6, $pn6) = ids_of($psql6);
+$mark = idle_mark($pn6);
+
+# The first chunk: the one row that fires the trigger, then enough rows that
+# psql and libpq, which buffer COPY data in 8 kB pieces, send most of it.
+# The rest stays in psql until the second chunk arrives, so the backend
+# processes the first row and then waits in ClientRead inside the COPY.
+$psql6->{stdin} .= "COPY pwet_trace_copy FROM STDIN;\n1\n" . ("0\n" x 20000);
+$psql6->{pwet_dirty} = 1;
+# hand the whole chunk to psql: one nonblocking pump may write only part of
+# it, and psql sends nothing before it has a full buffer
+my $copy_deadline = time() + $PostgreSQL::Test::Utils::timeout_default;
+while ($psql6->{stdin} ne '')
+{
+	die 'psql did not take the first COPY chunk' if time() > $copy_deadline;
+	$psql6->{run}->pump_nb;
+	usleep(10_000) if $psql6->{stdin} ne '';
+}
+
+# The trigger has run (its sequence is not transactional) and the backend is
+# blocked in ClientRead inside the COPY.  Nothing can be read from its ring
+# yet: it has not drained.
+$node->poll_query_until(
+	'postgres', qq(
+	SELECT (SELECT is_called FROM pwet_trace_copy_seq)
+	   AND (SELECT state = 'active' AND wait_event = 'ClientRead'
+	        FROM pg_stat_activity WHERE pid = $pid6);
+)) or die "backend $pid6 never waited for COPY data after the trigger ran";
+is(run_sql($psql6, ("0\n" x 10) . "\\."), '', 'COPY succeeded');
+wait_for_marker($pn6, 'Idle', $mark);
+
+my ($copy_qs, $copy_ue, $trg_ee) = split /\|/,
+  rsql(
+	'postgres', qq(
+	SELECT min(seq) FILTER (WHERE wait_event = 'QueryStart') || '|'
+	    || min(seq) FILTER (WHERE wait_event = 'UtilityEnd') || '|'
+	    || min(seq) FILTER (WHERE wait_event = 'ExecEnd')
+	FROM pg_get_wait_event_trace($pn6) WHERE seq > $mark;
+));
+cmp_ok(
+	rsql(
+		'postgres', qq(
+		SELECT count(*) FROM pg_get_wait_event_trace($pn6)
+		WHERE seq > $trg_ee AND seq < $copy_ue AND wait_event = 'ClientRead';
+	)),
+	'>=', 1,
+	'COPY waited in ClientRead after the trigger\'s statement ended');
+is( markers_after($pn6, $mark, 0, 'Idle', 'IdleInTransaction', 'UtilityEnd'),
+	'UtilityEnd,Idle',
+	'...and no Idle marker was written inside the COPY (the one at the end is the pause after it)'
+);
+is( rsql(
+		'postgres', qq(
+		SELECT string_agg(DISTINCT statement_seq::text, ',')
+		FROM pg_wait_event_trace_by_statement($pn6)
+		WHERE wait_event = 'PgSleep' AND statement_seq > $mark;
+	)),
+	$copy_qs,
+	'the trigger\'s sleep is in the COPY\'s bucket')
+  or diag(raw_sleeps($pn6, $mark));
+$psql6->quit;
+
+# ---------------------------------------------------------------------
+# (h) cursors: an executor that outlives the statement that started it
+# ---------------------------------------------------------------------
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION pwet_trace_cursor() RETURNS void LANGUAGE plpgsql AS $body$
+DECLARE
+    c refcursor := 'pwet_trace_c';
+BEGIN
+    EXECUTE 'DECLARE pwet_trace_c CURSOR FOR SELECT 1';
+    CLOSE c;
+    PERFORM pg_sleep(0.1) FROM generate_series(1, 1);
+END
+$body$;
+CREATE FUNCTION pwet_trace_sleepy(i int) RETURNS int LANGUAGE plpgsql AS $body$
+BEGIN
+    PERFORM pg_sleep(0.1);
+    RETURN i;
+END
+$body$;
+));
+my $psql7 = $node->background_psql('postgres');
+$psql7->query_safe('SET pg_wait_event_tracing.capture = trace;');
+my ($pid7, $pn7) = ids_of($psql7);
+
+# Run $sql in session 7 and check that every PgSleep wait it caused is in
+# one bucket, opened by the $nth depth-0 QueryStart of $sql.  DECLARE
+# CURSOR writes two of them: its own and its query's, which it parses
+# inside the utility statement.
+sub check_sleep_bucket
+{
+	my ($sql, $nth, $min_calls, $name) = @_;
+	my $m = idle_mark($pn7);
+	is(run_sql($psql7, $sql), '', "$name: ran");
+	wait_for_marker($pn7, 'Idle', $m);
+	my $qs = rsql(
+		'postgres', qq(
+		SELECT seq FROM pg_get_wait_event_trace($pn7)
+		WHERE seq > $m AND wait_event = 'QueryStart' AND depth = 0
+		ORDER BY seq OFFSET $nth - 1 LIMIT 1;
+	));
+	my ($buckets, $calls, $raw) = split /\|/,
+	  rsql(
+		'postgres', qq(
+		SELECT coalesce(string_agg(DISTINCT bucket, ','), '') || '|'
+		       || coalesce(sum(calls), 0) || '|'
+		       || (SELECT count(*) FROM pg_get_wait_event_trace($pn7)
+		           WHERE seq > $m AND wait_event = 'PgSleep')
+		FROM pg_wait_event_trace_by_statement($pn7)
+		WHERE wait_event = 'PgSleep'
+		  AND (statement_seq > $m OR statement_seq IS NULL);
+	));
+	is($buckets, $qs, "$name: the sleeps are in the bucket of statement $nth")
+	  or diag(markers_after($pn7, $m, 1), "\n", raw_sleeps($pn7, $m));
+	cmp_ok($calls, '>=', $min_calls, "$name: at least $min_calls PgSleep waits")
+	  or diag(raw_sleeps($pn7, $m));
+	is($calls, $raw, "$name: all of them");
+}
+
+# DECLARE inside a function, CLOSE from PL/pgSQL (no utility statement):
+# the PERFORM after it is still inside the SELECT
+check_sleep_bucket("BEGIN;\nSELECT pwet_trace_cursor();\nROLLBACK;",
+	2, 1, 'DECLARE and CLOSE inside a function');
+
+# a WITH HOLD cursor is run to completion at COMMIT: its function's SQL
+# belongs to the COMMIT.  With drain_at_idle the ExecEnd of such a cursor is
+# written inside CommitTransaction() (PreCommit_Portals(), interrupts not yet
+# held), the drain-in-commit path of the hook.
+check_sleep_bucket(
+	"BEGIN;\nDECLARE pwet_trace_hc CURSOR WITH HOLD FOR "
+	  . "SELECT pwet_trace_sleepy(i) FROM generate_series(1, 2) i;\n"
+	  . "COMMIT;",
+	4, 2, 'WITH HOLD cursor materialized at commit');
+run_sql($psql7, 'CLOSE pwet_trace_hc;');
+
+# FETCH from a cursor declared by an earlier statement
+check_sleep_bucket(
+	"BEGIN;\nDECLARE pwet_trace_fc CURSOR FOR "
+	  . "SELECT pwet_trace_sleepy(i) FROM generate_series(1, 2) i;\n"
+	  . "FETCH ALL FROM pwet_trace_fc;\nCOMMIT;",
+	4, 2, 'FETCH from a cursor declared earlier');
+
+# Every PgSleep wait after seq $m of ring $pn7 is in one bucket, opened by
+# the first depth-0 ExecStart after $m (a named prepared statement).
+sub check_sleep_in_exec_bucket
+{
+	my ($m, $name) = @_;
+	my $es = rsql(
+		'postgres', qq(
+		SELECT min(seq) FROM pg_get_wait_event_trace($pn7)
+		WHERE seq > $m AND wait_event = 'ExecStart' AND depth = 0;
+	));
+	my ($buckets, $calls, $raw) = split /\|/,
+	  rsql(
+		'postgres', qq(
+		SELECT coalesce(string_agg(DISTINCT bucket, ','), '') || '|'
+		       || coalesce(sum(calls), 0) || '|'
+		       || (SELECT count(*) FROM pg_get_wait_event_trace($pn7)
+		           WHERE seq > $m AND wait_event = 'PgSleep')
+		FROM pg_wait_event_trace_by_statement($pn7)
+		WHERE wait_event = 'PgSleep'
+		  AND (statement_seq > $m OR statement_seq IS NULL);
+	));
+	is($buckets, $es, "$name: the sleeps are in the bucket of the Execute")
+	  or diag(markers_after($pn7, $m, 1), "\n", raw_sleeps($pn7, $m));
+	cmp_ok($calls, '>=', 1, "$name: at least one PgSleep wait")
+	  or diag(raw_sleeps($pn7, $m));
+	is($calls, $raw, "$name: all of them");
+}
+
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE pwet_trace_pt (a int) PARTITION BY LIST (a);
+CREATE TABLE pwet_trace_pt1 PARTITION OF pwet_trace_pt FOR VALUES IN (1);
+CREATE TABLE pwet_trace_pt2 PARTITION OF pwet_trace_pt FOR VALUES IN (2);
+CREATE FUNCTION pwet_trace_stable() RETURNS int STABLE LANGUAGE plpgsql
+AS $body$
+BEGIN
+    PERFORM pg_sleep(0.1);
+    RETURN 1;
+END
+$body$;
+));
+run_sql($psql7, 'SET plan_cache_mode = force_generic_plan;');
+run_sql($psql7,
+	'SELECT count(*) FROM pwet_trace_pt WHERE a = pwet_trace_stable() '
+	  . '\parse pwet_trace_prune');
+# first execution: the generic plan is made at Bind, and the planner
+# evaluates the stable function for its estimate; then initial pruning
+# evaluates it at executor start
+$mark = idle_mark($pn7);
+run_sql($psql7, '\bind_named pwet_trace_prune \g');
+wait_for_marker($pn7, 'Idle', $mark);
+check_sleep_in_exec_bucket($mark, 'generic plan made at Bind');
+# second execution: the cached plan, initial pruning only
+$mark = idle_mark($pn7);
+run_sql($psql7, '\bind_named pwet_trace_prune \g');
+wait_for_marker($pn7, 'Idle', $mark);
+check_sleep_in_exec_bucket($mark, 'initial pruning at executor start');
+
+# The depth of the last ExecStart of ring $pn after seq $m.
+sub last_exec_depth
+{
+	my ($pn, $m) = @_;
+	return rsql(
+		'postgres', qq(
+		SELECT depth FROM pg_get_wait_event_trace($pn)
+		WHERE seq > $m AND wait_event = 'ExecStart'
+		ORDER BY seq DESC LIMIT 1;
+	));
+}
+
+# A SHOW run by a volatile function that a stable function calls while the
+# plan is made (an estimate) and started (initial pruning): its UtilityEnd
+# is nested and does not end the statement, so one bucket holds every sleep.
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION pwet_trace_vshow() RETURNS int LANGUAGE plpgsql AS $body$
+BEGIN
+    EXECUTE 'SHOW work_mem';
+    PERFORM pg_sleep(0.1);
+    RETURN 1;
+END
+$body$;
+CREATE FUNCTION pwet_trace_est() RETURNS int STABLE LANGUAGE plpgsql
+AS $body$
+BEGIN
+    RETURN (SELECT pwet_trace_vshow());
+END
+$body$;
+));
+check_sleep_bucket(
+	'SELECT count(*) FROM pwet_trace_pt WHERE a = pwet_trace_est();',
+	1, 2, 'SHOW run while the plan is made and started');
+
+# An ExecutorStart that fails inside initial pruning, its error caught by
+# an EXCEPTION block (a subtransaction): the statement after it is at
+# depth 0 again.
+$node->safe_psql(
+	'postgres', q(
+CREATE ROLE pwet_trace_r;
+-- the probe reads the session's own ring through this view
+GRANT pg_read_all_stats TO pwet_trace_r;
+CREATE TABLE pwet_trace_denied (a int);
+GRANT SELECT ON pwet_trace_pt TO pwet_trace_r;
+CREATE FUNCTION pwet_trace_prune_catch() RETURNS int STABLE LANGUAGE plpgsql
+AS $body$
+BEGIN
+    BEGIN
+        PERFORM 1 FROM pwet_trace_denied;
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    RETURN 1;
+END
+$body$;
+));
+run_sql($psql7, 'SET ROLE pwet_trace_r;');
+run_sql($psql7,
+	'SELECT count(*) FROM pwet_trace_pt WHERE a = pwet_trace_prune_catch() '
+	  . '\parse pwet_trace_prune_catch');
+run_sql($psql7, "\\bind_named pwet_trace_prune_catch \\g\n" x 2);
+$mark = idle_mark($pn7);
+run_sql($psql7, 'SELECT 1;');
+wait_for_marker($pn7, 'Idle', $mark);
+is(last_exec_depth($pn7, $mark), '0',
+	'a caught error in ExecutorStart (initial pruning) leaves depth 0');
+run_sql($psql7, 'RESET ROLE;');
+$psql7->quit;
+
+# Errors in ExecutorStart in a session that does not trace when the error
+# happens, and inside savepoints and nested EXCEPTION blocks.
+my $psql9 = $node->background_psql('postgres', on_error_stop => 0);
+my ($pid9, $pn9) = ids_of($psql9);
+
+# capture off: ExecutorStart fails (read-only transaction), the transaction
+# aborts, then trace is switched on
+run_sql($psql9, 'BEGIN READ ONLY;');
+like(run_sql($psql9, 'INSERT INTO pwet_trace_denied VALUES (1);'),
+	qr/read-only transaction/, 'INSERT fails in ExecutorStart');
+run_sql($psql9, 'ROLLBACK;');
+run_sql($psql9, 'SET pg_wait_event_tracing.capture = trace;');
+$mark = idle_mark($pn9);
+run_sql($psql9, 'SELECT 1;');
+wait_for_marker($pn9, 'Idle', $mark);
+is(last_exec_depth($pn9, $mark), '0',
+	'an ExecutorStart that failed with capture off leaves depth 0');
+
+# an ExecutorStart error inside savepoints, then ROLLBACK TO SAVEPOINT
+run_sql($psql9, 'SET ROLE pwet_trace_r;');
+$mark = idle_mark($pn9);
+like(
+	run_sql($psql9,
+		"BEGIN;\nSAVEPOINT s1;\nSAVEPOINT s2;\n"
+		  . "SELECT 1 FROM pwet_trace_denied;\nROLLBACK TO s2;\n"
+		  . "SELECT 2;\nRELEASE s1;\nCOMMIT;"),
+	qr/permission denied/,
+	'the SELECT inside the savepoints fails in ExecutorStart');
+wait_for_marker($pn9, 'Idle', $mark);
+is(last_exec_depth($pn9, $mark), '0',
+	'after ROLLBACK TO SAVEPOINT the next statement is at depth 0');
+
+# nested EXCEPTION blocks inside a running query: after both catches, the
+# function's next statement is at depth 1 (inside the outer SELECT's run)
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION pwet_trace_nested_catch() RETURNS int LANGUAGE plpgsql
+AS $body$
+BEGIN
+    BEGIN
+        BEGIN
+            PERFORM 1 FROM pwet_trace_denied;
+        EXCEPTION WHEN insufficient_privilege THEN NULL;
+        END;
+        PERFORM 1 FROM pwet_trace_denied;
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    PERFORM pg_sleep(0.1);
+    RETURN 1;
+END
+$body$;
+));
+$mark = idle_mark($pn9);
+run_sql($psql9, 'SELECT pwet_trace_nested_catch();');
+wait_for_marker($pn9, 'Idle', $mark);
+is( rsql(
+		'postgres', qq(
+		SELECT depth FROM pg_get_wait_event_trace($pn9)
+		WHERE seq > $mark AND wait_event = 'ExecStart'
+		  AND seq < (SELECT min(seq) FROM pg_get_wait_event_trace($pn9)
+		             WHERE seq > $mark AND wait_event = 'PgSleep')
+		ORDER BY seq DESC LIMIT 1;
+	)),
+	'1',
+	'after nested caught errors, the function\'s next statement is at depth 1')
+  or diag(raw_sleeps($pn9, $mark));
+$mark = idle_mark($pn9);
+run_sql($psql9, 'SELECT 3;');
+wait_for_marker($pn9, 'Idle', $mark);
+is(last_exec_depth($pn9, $mark), '0', '...and the next query at depth 0');
+run_sql($psql9, 'RESET ROLE;');
+$psql9->quit;
+
+# A fresh connection whose first executor call happens inside an open
+# savepoint (nothing has run an executor in that backend before) and
+# fails.  The session is found by application_name, so that no query of
+# the test's own runs in it first.
+my $psql10 = $node->background_psql(
+	'postgres',
+	on_error_stop => 0,
+	connstr => $node->connstr('postgres') . ' application_name=pwet_fresh');
+run_sql($psql10, 'SET pg_wait_event_tracing.capture = trace;');
+like(
+	run_sql($psql10,
+		"BEGIN READ ONLY;\nSAVEPOINT s;\n"
+		  . "INSERT INTO pwet_trace_denied VALUES (1);\nROLLBACK TO s;\n"
+		  . "SELECT pg_sleep(0.01);\nCOMMIT;\nSELECT pg_sleep(0.01);"),
+	qr/read-only transaction/,
+	'fresh connection: the INSERT in the savepoint fails in ExecutorStart');
+# the session is found by application_name; nothing of the test runs in it
+my $pid10 = $node->safe_psql('postgres',
+	"SELECT pid FROM pg_stat_activity WHERE application_name = 'pwet_fresh'");
+my $pn10 = $node->safe_psql('postgres',
+	"SELECT id FROM pg_stat_get_backend_idset() AS id "
+	  . "WHERE pg_stat_get_backend_pid(id) = $pid10");
+$SESS{$pn10} = $psql10;
+$PID_OF{$pn10} = $pid10;
+$psql10->{pwet_dirty} = 1;
+wait_for_marker($pn10, 'Idle', -1);
+is( rsql(
+		'postgres', qq(
+		SELECT count(*) FILTER (WHERE depth = 0) || ':'
+		       || count(*) FILTER (WHERE depth <> 0)
+		FROM pg_get_wait_event_trace($pn10)
+		WHERE wait_event = 'ExecStart';
+	)),
+	'3:0',
+	'fresh connection: every ExecStart, after the failure too, is at depth 0');
+$psql10->quit;
+
+# PL/Perl's return_next catches the error of a domain CHECK that fails in
+# ExecutorStart (a SQL function reading a table the role may not read) and
+# lets the function go on without a subtransaction rollback: the SPI query
+# after it is still at depth 1, inside the outer SELECT.
+my $have_plperl = $node->safe_psql('postgres',
+	"SELECT count(*) FROM pg_available_extensions WHERE name = 'plperl';") eq '1';
+SKIP:
+{
+	skip 'PL/Perl is not available', 2 unless $have_plperl;
+
+	$node->safe_psql(
+		'postgres', q(
+CREATE EXTENSION plperl;
+CREATE FUNCTION pwet_trace_chk(int) RETURNS bool STABLE LANGUAGE sql
+    AS 'SELECT true FROM pwet_trace_denied LIMIT 1';
+CREATE DOMAIN pwet_trace_dom AS int CHECK (pwet_trace_chk(VALUE));
+CREATE FUNCTION pwet_trace_plperl() RETURNS SETOF pwet_trace_dom
+LANGUAGE plperl AS $body$
+    eval { return_next(1); };
+    spi_exec_query('SELECT pg_sleep(0.1)');
+    return;
+$body$;
+));
+	my $psql11 = $node->background_psql('postgres');
+	$psql11->query_safe('SET pg_wait_event_tracing.capture = trace;');
+	my ($pid11, $pn11) = ids_of($psql11);
+	run_sql($psql11, 'SET ROLE pwet_trace_r;');
+	$mark = idle_mark($pn11);
+	# core warns about resources the caught error left open; no ERROR
+	unlike(run_sql($psql11, 'SELECT * FROM pwet_trace_plperl();'),
+		qr/ERROR/, 'PL/Perl: the function caught the error and returned');
+	wait_for_marker($pn11, 'Idle', $mark);
+	is( rsql(
+			'postgres', qq(
+			SELECT depth FROM pg_get_wait_event_trace($pn11)
+			WHERE seq > $mark AND wait_event = 'ExecStart'
+			  AND seq < (SELECT min(seq) FROM pg_get_wait_event_trace($pn11)
+			             WHERE seq > $mark AND wait_event = 'PgSleep')
+			ORDER BY seq DESC LIMIT 1;
+		)),
+		'1',
+		'PL/Perl: the SPI query after the caught error is at depth 1')
+	  or diag(raw_sleeps($pn11, $mark));
+	$psql11->quit;
+}
+
+# A session that speaks the protocol itself (psql cannot send an Execute
+# with a row limit), over $node->raw_connect() and with blocking send() and
+# recv() on it, as core's own protocol tests do (src/test/postmaster/t/
+# 004_negotiate.pl).  Only where raw_connect() works over a Unix-domain
+# socket ($proto_ok below): the hand-made startup packet carries no
+# password, and the test cluster trusts only those connections (on Windows
+# TCP connections use SSPI).  The user is the one psql connects as, asked
+# from the server (no getpwuid(), which Windows does not have).  Returns the
+# backend pid and closures: send($type, $body), recv_until($type), which
+# reads messages up to and including one of type $type and returns the
+# types seen (and the BackendKeyData body, if any), and close().  The
+# session dies if the server sends an error or closes the connection; a
+# server that stops answering is bounded by the test's own timeout, as in
+# core.
+sub proto_connect
+{
+	my $user = $node->safe_psql('postgres', 'SELECT current_user;');
+	my $sock = $node->raw_connect();
+
+	my $send = sub {
+		my ($type, $body) = @_;
+		my $msg = $type . pack('N', length($body) + 4) . $body;
+		while (length $msg)
+		{
+			my $n = $sock->send($msg);
+			die "write to the server failed: $!" unless $n;
+			substr($msg, 0, $n) = '';
+		}
+	};
+	my $read_n = sub {
+		my ($n) = @_;
+		my $buf = '';
+		while (length($buf) < $n)
+		{
+			# like core's tests, judge recv() by the data it returns (its
+			# return value, the peer address, differs between platforms)
+			my $got = '';
+			$sock->recv($got, $n - length($buf));
+			die "read from the server failed or the connection closed: $!"
+			  if !defined($got) || $got eq '';
+			$buf .= $got;
+		}
+		return $buf;
+	};
+	my $recv_until = sub {
+		my ($until) = @_;
+		my ($types, $key) = ('', undef);
+		while (1)
+		{
+			my ($type, $len) = unpack('a N', $read_n->(5));
+			my $body = $read_n->($len - 4);
+			die "server error: " . join(' ', split /\0/, substr($body, 1))
+			  if $type eq 'E';
+			$key = $body if $type eq 'K';
+			$types .= $type;
+			return ($types, $key) if $type eq $until;
+		}
+	};
+
+	$send->('', pack('N', 196608) . "user\0$user\0database\0postgres\0\0");
+	my (undef, $key) = $recv_until->('Z');
+	my $pid = unpack('N', $key);
+	my $pn = $node->safe_psql('postgres',
+		"SELECT id FROM pg_stat_get_backend_idset() AS id "
+		  . "WHERE pg_stat_get_backend_pid(id) = $pid;");
+	$PID_OF{$pn} = $pid;
+	return {
+		pid => $pid,
+		pn => $pn,
+		send => $send,
+		recv_until => $recv_until,
+		close => sub { $send->('X', ''); $sock->close(); },
+	};
+}
+
+# The probe of a session that speaks the protocol (see probe() above): wait
+# until it blocks in ClientRead, have it read its own ring in a simple
+# Query, and remember where that statement's markers begin.
+sub proto_probe
+{
+	my ($conn) = @_;
+	my $pn = $conn->{pn};
+
+	wait_idle($pn);
+	$conn->{send}->('Q', "SELECT count(*) FROM pg_backend_wait_event_trace;\0");
+	$conn->{recv_until}->('Z');
+	$PROBE_AT{$pn} = $raw->safe_psql(
+		'postgres', qq(
+		SELECT max(seq) FROM pg_get_wait_event_trace($pn)
+		WHERE wait_event = 'QueryStart';));
+	return ring_mark($pn);
+}
+
+# raw_connect() over a Unix-domain socket, as proto_connect() needs.
+my $proto_ok = $use_unix_sockets && $node->raw_connect_works();
+my $proto_skip = 'needs raw_connect() over a Unix-domain socket';
+
+# ---------------------------------------------------------------------
+# (i) a suspended portal, resumed after a pause
+# ---------------------------------------------------------------------
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION pwet_trace_susp(i int) RETURNS int LANGUAGE plpgsql AS $body$
+BEGIN
+    PERFORM pg_sleep(0.1);
+    EXECUTE 'SHOW work_mem';
+    RETURN i;
+END
+$body$;
+));
+SKIP:
+{
+	skip $proto_skip, 6 unless $proto_ok;
+
+	my $conn = proto_connect();
+	my ($send, $recv_until, $pid8, $pn8) =
+	  ($conn->{send}, $conn->{recv_until}, $conn->{pid}, $conn->{pn});
+	$send->('Q', "SET pg_wait_event_tracing.capture = trace;\0");
+	$recv_until->('Z');
+	my $m8 = proto_probe($conn);
+
+	# Parse, Bind, Execute with a limit of one row, Flush
+	$send->('P',
+		"\0SELECT pwet_trace_susp(i) FROM generate_series(1, 2) i\0"
+		  . pack('n', 0));
+	$send->('B', "\0\0" . pack('n n n', 0, 0, 0));
+	$send->('E', "\0" . pack('N', 1));
+	$send->('H', '');
+	my ($types) = $recv_until->('s');
+	is($types, '12Ds', 'suspended portal: one row, then PortalSuspended');
+
+	# the backend now waits for input in the middle of the statement
+	$node->poll_query_until(
+		'postgres', qq(
+		SELECT wait_event = 'ClientRead' FROM pg_stat_activity
+		WHERE pid = $pid8;
+	)) or die "backend $pid8 did not wait for input";
+
+	# resume, then Sync
+	$send->('E', "\0" . pack('N', 0));
+	$send->('S', '');
+	($types) = $recv_until->('Z');
+	is($types, 'DCZ', 'suspended portal: the second Execute returned the rest');
+	proto_probe($conn);
+	$conn->{close}->();
+
+	# pg_sleep() can complete more than one wait: the first PgSleep record
+	# is the first Execute's, the last one the second Execute's.  With no
+	# record at all (a stalled pg_sleep()) the bounds are -1, so that the
+	# checks below fail with their diagnostics instead of stopping the test.
+	my ($first, $second, $sleeps) = split /\|/,
+	  rsql(
+		'postgres', qq(
+		SELECT coalesce(min(seq), -1) || '|' || coalesce(max(seq), -1)
+		       || '|' || count(*)
+		FROM pg_get_wait_event_trace($pn8)
+		WHERE seq > $m8 AND wait_event = 'PgSleep';
+	));
+	cmp_ok($sleeps, '>=', 2, 'suspended portal: a sleep in each Execute')
+	  or diag(raw_sleeps($pn8, $m8));
+	cmp_ok(
+		rsql(
+			'postgres', qq(
+			SELECT count(*) FROM pg_get_wait_event_trace($pn8)
+			WHERE seq > $first AND seq < $second
+			  AND wait_event = 'ClientRead';
+		)),
+		'>=', 1,
+		'suspended portal: the backend waited for input between them')
+	  or diag(raw_sleeps($pn8, $m8));
+	is( rsql(
+			'postgres', qq(
+			SELECT count(*) FROM pg_get_wait_event_trace($pn8)
+			WHERE seq > $first AND seq < $second
+			  AND wait_event IN ('Idle', 'IdleInTransaction');
+		)),
+		'0',
+		'suspended portal: no idle marker inside the statement');
+	is( rsql(
+			'postgres', qq(
+			SELECT string_agg(DISTINCT bucket, ',') || ':' || sum(calls)
+			FROM pg_wait_event_trace_by_statement($pn8)
+			WHERE wait_event = 'PgSleep' AND statement_seq > $m8;
+		)),
+		rsql(
+			'postgres', qq(
+			SELECT min(seq) || ':$sleeps' FROM pg_get_wait_event_trace($pn8)
+			WHERE seq > $m8 AND wait_event = 'QueryStart' AND depth = 0;
+		)),
+		'suspended portal: both sleeps are in the SELECT\'s bucket')
+	  or diag(raw_sleeps($pn8, $m8));
+}
+
+# ---------------------------------------------------------------------
+# (k) capture switched in the middle of things
+#
+# On this API frames are pushed only while the level is trace and the hooks
+# are installed by the switch itself (design 8.2).  The frames of calls that
+# were already running when the switch happened do not exist, so depths are
+# low until the statement that switched ends: every expectation below that
+# differs from the earlier implementation says so.
+# ---------------------------------------------------------------------
+
+# A session whose capture is still off, and its procnumber.  Its first
+# switch to trace attaches a new ring, which starts at seq 0, so its
+# markers are those after seq -1.
+sub off_session
+{
+	my $s = $node->background_psql('postgres', on_error_stop => 0);
+	my ($pid, $pn) = ids_of($s);
+	return ($s, $pn);
+}
+
+# The depths of the markers of ring $pn named in @only, in order.
+sub depths_of
+{
+	my ($pn, @only) = @_;
+	return markers_after($pn, -1, 1, @only);
+}
+
+# B1 and M4: the state of a session's own process, read in the same query
+# as the statements around it.
+my $KSTATE = q(SELECT level || ' ' || hooks || ' ' || pending || ' ' || xact_callback
+	FROM pg_wait_event_tracing_processes WHERE pid = pg_backend_pid());
+
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION pwet_trace_on() RETURNS void SECURITY DEFINER
+LANGUAGE plpgsql AS $body$
+BEGIN
+    PERFORM set_config('pg_wait_event_tracing.capture', 'trace', false);
+END
+$body$;
+CREATE FUNCTION pwet_trace_toggle_on() RETURNS int LANGUAGE plpgsql AS $body$
+BEGIN
+    PERFORM set_config('pg_wait_event_tracing.capture', 'trace', false);
+    PERFORM pg_sleep(0.01);
+    EXECUTE 'SHOW work_mem';
+    RETURN 1;
+END
+$body$;
+CREATE PROCEDURE pwet_trace_toggle_call() LANGUAGE plpgsql AS $body$
+BEGIN
+    PERFORM 1;
+    COMMIT;
+    PERFORM set_config('pg_wait_event_tracing.capture', 'trace', false);
+    PERFORM pg_sleep(0.01);
+    COMMIT;
+    PERFORM pwet_trace_sleepy(1);
+END
+$body$;
+CREATE FUNCTION pwet_trace_offon() RETURNS int LANGUAGE plpgsql AS $body$
+BEGIN
+    PERFORM pg_sleep(0.01);
+    PERFORM set_config('pg_wait_event_tracing.capture', 'off', false);
+    PERFORM pg_sleep(0.01);
+    PERFORM set_config('pg_wait_event_tracing.capture', 'trace', false);
+    PERFORM pg_sleep(0.01);
+    EXECUTE 'SHOW work_mem';
+    RETURN 1;
+END
+$body$;
+CREATE FUNCTION pwet_trace_catch_only() RETURNS int LANGUAGE plpgsql AS $body$
+BEGIN
+    BEGIN
+        PERFORM 1 / d FROM pwet_trace_divzero_rows;
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    RETURN 1;
+END
+$body$;
+CREATE FUNCTION pwet_trace_catch_then_on() RETURNS int LANGUAGE plpgsql
+AS $body$
+BEGIN
+    BEGIN
+        PERFORM 1 / d FROM pwet_trace_divzero_rows;
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    PERFORM set_config('pg_wait_event_tracing.capture', 'trace', false);
+    PERFORM pg_sleep(0.01);
+    RETURN 1;
+END
+$body$;
+));
+
+# Switched on inside a function called by a top-level SELECT.  CHANGED: the
+# SELECT's own frames were never pushed, so what the function runs after the
+# switch is at depth 0 (it was 1 when frames were pushed at every level); the
+# SELECT's ExecEnd and the next statement are at depth 0 as before.
+my ($sk, $pnk) = off_session();
+is(run_sql($sk, "SELECT pwet_trace_toggle_on();\nSELECT 2;"),
+	'', 'switch inside a function: ran');
+wait_for_marker($pnk, 'Idle', -1);
+my $mk = depths_of($pnk);
+like($mk, qr/ExecEnd:0,/,
+	'switch inside a function: the SELECT\'s ExecEnd is at depth 0')
+  or diag($mk);
+unlike($mk, qr/^(?:[A-Za-z]+:[1-9][0-9]*,)+ExecEnd:0,/,
+	'switch inside a function: CHANGED, nothing before the ExecEnd is nested (the SELECT\'s frames do not exist)'
+);
+like($mk, qr/UtilityStart:0,UtilityEnd:0,.*ExecEnd:0,.*QueryStart:0,ExecStart:0,ExecEnd:0,/,
+	'switch inside a function: its SHOW is at depth 0, the next statement at depth 0'
+);
+$sk->quit;
+
+# B1 (the review of the trace level): off from trace inside a block, then a
+# further statement in the block.  The deferred unhook is completed by the
+# full reconcile at the next parse, so the transaction callback is gone at
+# the COMMIT and in every later transaction.
+($sk, $pnk) = off_session();
+run_sql($sk, 'SET pg_wait_event_tracing.capture = trace;');
+is( $sk->query_safe(
+		"BEGIN; SET pg_wait_event_tracing.capture = off; SELECT 1; COMMIT; $KSTATE;"),
+	"1\noff 0 false false",
+	'switch to off inside a block: hooks and callback are gone after the COMMIT (B1)'
+);
+is($sk->query_safe($KSTATE), 'off 0 false false', '...and after one more statement');
+$sk->quit;
+
+# M4: off and on again inside one statement leaves nothing pending.
+($sk, $pnk) = off_session();
+run_sql($sk, 'SET pg_wait_event_tracing.capture = trace;');
+is( $sk->query_safe(
+		"SELECT pwet_trace_offon();\n$KSTATE;"),
+	"1\ntrace 127 false true",
+	'off and on inside one statement: no reconcile left pending (M4)');
+$sk->quit;
+
+# Switched on inside a CALL, between two COMMITs.  CHANGED: the CALL's own
+# utility frame was never pushed, so the COMMIT inside it is at depth 0 and
+# the rule closes the CALL there; the statements the procedure runs after the
+# switch are at executor depth 0, and the function it calls runs its own at
+# depth 1 (frames of calls started after the switch exist).
+($sk, $pnk) = off_session();
+is(run_sql($sk, 'CALL pwet_trace_toggle_call();'), '',
+	'switch inside a CALL: ran');
+wait_for_marker($pnk, 'Idle', -1);
+is(depths_of($pnk, @txn), 'TxnCommit:0,TxnCommit:0',
+	'switch inside a CALL: CHANGED, the COMMIT inside is at depth 0 (the CALL\'s frame was never pushed)'
+);
+is(depths_of($pnk, 'ExecStart'), 'ExecStart:0,ExecStart:0,ExecStart:1',
+	'switch inside a CALL: executor depths of the statements after it');
+$sk->quit;
+
+# Switched on in a transaction block after a statement failed in
+# ExecutorStart inside a savepoint (capture still off then): unchanged.
+($sk, $pnk) = off_session();
+like(
+	run_sql($sk,
+		"BEGIN READ ONLY;\nSAVEPOINT s;\n"
+		  . "INSERT INTO pwet_trace_denied VALUES (1);\nROLLBACK TO s;\n"
+		  . "SET pg_wait_event_tracing.capture = trace;\n"
+		  . "SELECT pg_sleep(0.01);\nCOMMIT;\nSELECT pg_sleep(0.01);"),
+	qr/read-only transaction/,
+	'switch after a failed statement in a savepoint: the INSERT failed');
+wait_for_marker($pnk, 'Idle', -1);
+is(depths_of($pnk, 'ExecStart'), 'ExecStart:0,ExecStart:0',
+	'switch after a failed statement in a savepoint: both SELECTs at depth 0');
+$sk->quit;
+
+# Switched on after a WITH HOLD cursor was declared: its function's SQL,
+# run at COMMIT through the hooks that the switch installed, is nested and
+# belongs to the COMMIT (unchanged).
+($sk, $pnk) = off_session();
+is( run_sql(
+		$sk,
+		"BEGIN;\nDECLARE pwet_trace_hc2 CURSOR WITH HOLD FOR "
+		  . "SELECT pwet_trace_sleepy(i) FROM generate_series(1, 2) i;\n"
+		  . "SET pg_wait_event_tracing.capture = trace;\nCOMMIT;"),
+	'',
+	'switch with a WITH HOLD cursor open: ran');
+wait_for_marker($pnk, 'Idle', -1);
+is(depths_of($pnk, 'ExecStart'), 'ExecStart:1,ExecStart:1',
+	'switch with a WITH HOLD cursor open: its SQL is nested');
+my $hold_want = rsql(
+	'postgres', qq(
+	SELECT min(seq) || ':' || (SELECT count(*)
+	                          FROM pg_get_wait_event_trace($pnk)
+	                          WHERE wait_event = 'PgSleep')
+	FROM pg_get_wait_event_trace($pnk)
+	WHERE wait_event = 'QueryStart' AND depth = 0;
+));
+like($hold_want, qr/^[0-9]+:([2-9]|[0-9]{2,})$/,
+	'switch with a WITH HOLD cursor open: COMMIT opened, at least 2 sleeps')
+  or diag(raw_sleeps($pnk, -1));
+is( rsql(
+		'postgres', qq(
+		SELECT string_agg(DISTINCT bucket, ',') || ':' || sum(calls)
+		FROM pg_wait_event_trace_by_statement($pnk)
+		WHERE wait_event = 'PgSleep';
+	)),
+	$hold_want,
+	'switch with a WITH HOLD cursor open: its sleeps are in COMMIT\'s bucket')
+  or diag(raw_sleeps($pnk, -1));
+run_sql($sk, 'CLOSE pwet_trace_hc2;');
+$sk->quit;
+
+# Switched on inside a utility statement that then fails: that statement
+# wrote no UtilityStart, so it gets no UtilityEnd on error either (it does
+# on a normal return); the abort ends it, and the next statement has its
+# own bucket.  The procedure commits after the switch, as the abort would
+# otherwise undo the switch itself.  Its own statements run at executor
+# depth 0 (unchanged).  The COMMIT is at depth 0 now, not 1: the CALL's
+# utility frame does not exist.  The expected list has the markers of the
+# probe that idle_mark() sent between the two statements (QueryStart to Idle
+# in the middle).
+$node->safe_psql(
+	'postgres', q(
+CREATE PROCEDURE pwet_trace_on_fail() LANGUAGE plpgsql AS $body$
+BEGIN
+    PERFORM set_config('pg_wait_event_tracing.capture', 'trace', false);
+    COMMIT;
+    PERFORM 1;
+    RAISE EXCEPTION 'pwet utility fails';
+END
+$body$;
+));
+($sk, $pnk) = off_session();
+like(run_sql($sk, 'CALL pwet_trace_on_fail();'),
+	qr/pwet utility fails/,
+	'switch inside a failing utility statement: it failed');
+wait_for_marker($pnk, 'Idle', -1);
+my $mku = idle_mark($pnk);
+is(run_sql($sk, 'SELECT pg_sleep(0.1);'), '',
+	'switch inside a failing utility statement: next statement ran');
+wait_for_marker($pnk, 'Idle', $mku);
+is( depths_of($pnk),
+	'ExecEnd:0,TxnCommit:0,QueryStart:0,ExecStart:0,ExecEnd:0,TxnAbort:0,'
+	  . 'Idle:0,QueryStart:0,ExecStart:0,ExecEnd:0,TxnCommit:0,Idle:0,'
+	  . 'QueryStart:0,ExecStart:0,ExecEnd:0,TxnCommit:0,Idle:0',
+	'switch inside a failing utility statement: no UtilityEnd, then TxnAbort (CHANGED: the COMMIT is at depth 0)'
+);
+my $fail_want = rsql(
+	'postgres', qq(
+	SELECT min(seq) || ':' || (SELECT count(*)
+	                          FROM pg_get_wait_event_trace($pnk)
+	                          WHERE wait_event = 'PgSleep')
+	FROM pg_get_wait_event_trace($pnk)
+	WHERE wait_event = 'QueryStart' AND depth = 0 AND seq > $mku;
+));
+like($fail_want, qr/^[0-9]+:[1-9][0-9]*$/,
+	'switch inside a failing utility statement: SELECT opened, it slept')
+  or diag(raw_sleeps($pnk, $mku));
+is( rsql(
+		'postgres', qq(
+		SELECT string_agg(DISTINCT bucket, ',') || ':' || sum(calls)
+		FROM pg_wait_event_trace_by_statement($pnk)
+		WHERE wait_event = 'PgSleep';
+	)),
+	$fail_want,
+	'switch inside a failing utility statement: the SELECT\'s sleep is its own')
+  or diag(raw_sleeps($pnk, $mku));
+$sk->quit;
+
+# Switched off and on again inside a function (the session is at trace when
+# the SELECT starts, so its frames exist).  UNCHANGED, against the design's
+# first reading: the off cannot unhook while the SELECT's frames are on the
+# stack, so the hooks stay, and the new ring's markers are nested until the
+# SELECT ends.
+($sk, $pnk) = off_session();
+run_sql($sk, 'SET pg_wait_event_tracing.capture = trace;');
+is(run_sql($sk, "SELECT pwet_trace_offon();\nSELECT 2;"),
+	'', 'off and on inside a function: ran');
+wait_for_marker($pnk, 'Idle', -1);
+$mk = depths_of($pnk);
+like($mk, qr/^(?:[A-Za-z]+:[1-9][0-9]*,)+ExecEnd:0,/,
+	'off and on inside a function: every marker before its ExecEnd is nested')
+  or diag($mk);
+like($mk, qr/ExecStart:1,.*UtilityStart:1,UtilityEnd:1,.*ExecEnd:0,.*ExecStart:0,/,
+	'off and on inside a function: nested at 1, the next statement at 0');
+$sk->quit;
+
+# An error caught with capture off, then capture on: in a separate
+# statement (unchanged), and inside the same function (CHANGED).
+($sk, $pnk) = off_session();
+is(run_sql($sk, 'SELECT pwet_trace_catch_only();'), '',
+	'caught error, capture off: ran');
+run_sql($sk, "SET pg_wait_event_tracing.capture = trace;\n"
+	  . "SELECT pwet_trace_sleepy(1);");
+wait_for_marker($pnk, 'Idle', -1);
+is(depths_of($pnk, 'ExecStart'), 'ExecStart:0,ExecStart:1',
+	'caught error with capture off, then on: depths 0 and 1');
+$sk->quit;
+
+($sk, $pnk) = off_session();
+is(run_sql($sk, "SELECT pwet_trace_catch_then_on();\nSELECT pwet_trace_sleepy(1);"),
+	'', 'caught error, then on inside the function: ran');
+wait_for_marker($pnk, 'Idle', -1);
+is(depths_of($pnk, 'ExecStart'), 'ExecStart:0,ExecStart:0,ExecStart:1',
+	'caught error, then on inside the function: CHANGED, depths 0, then 0 and 1');
+$sk->quit;
+
+# PL/Perl's return_next() catches the error without a rollback while
+# capture is off; the function then switches capture on (as the PL/pgSQL
+# case above, so the first depth is 0 as well).
+SKIP:
+{
+	skip 'PL/Perl is not available', 2 unless $have_plperl;
+
+	$node->safe_psql(
+		'postgres', q(
+CREATE FUNCTION pwet_trace_plperl_on() RETURNS SETOF pwet_trace_dom
+LANGUAGE plperl AS $body$
+    eval { return_next(1); };
+    spi_exec_query('SELECT pwet_trace_on()');
+    spi_exec_query('SELECT pg_sleep(0.01)');
+    return;
+$body$;
+));
+	($sk, $pnk) = off_session();
+	run_sql($sk, 'SET ROLE pwet_trace_r;');
+	unlike(
+		run_sql($sk,
+			"SELECT * FROM pwet_trace_plperl_on();\nSELECT pwet_trace_sleepy(1);"
+		),
+		qr/ERROR/,
+		'PL/Perl, caught with capture off: no error');
+	wait_for_marker($pnk, 'Idle', -1);
+	is(depths_of($pnk, 'ExecStart'), 'ExecStart:0,ExecStart:0,ExecStart:1',
+		'PL/Perl, caught with capture off, then on: CHANGED like its PL/pgSQL counterpart'
+	);
+	$sk->quit;
+}
+
+# Switched on between two Executes of a suspended portal, from another
+# portal of the same transaction: the resumed execution's SQL is nested
+# (the portal's executor started after the switch ... no: before it, so its
+# frames do not exist; the nested SQL it runs afterwards is at depth 0 and
+# the nested SQL of the first Execute was not recorded at all).
+SKIP:
+{
+	skip $proto_skip, 3 unless $proto_ok;
+
+	my $conn = proto_connect();
+	my ($send, $recv_until, $pnp) =
+	  ($conn->{send}, $conn->{recv_until}, $conn->{pn});
+
+	$send->('P',
+		"\0SELECT pwet_trace_susp(i) FROM generate_series(1, 2) i\0"
+		  . pack('n', 0));
+	$send->('B', "p1\0\0" . pack('n n n', 0, 0, 0));
+	$send->('E', "p1\0" . pack('N', 1));
+	$send->('H', '');
+	my ($types) = $recv_until->('s');
+	is($types, '12Ds', 'switch with a suspended portal: first row');
+
+	$send->('P', "s2\0SELECT pwet_trace_on()\0" . pack('n', 0));
+	$send->('B', "p2\0s2\0" . pack('n n n', 0, 0, 0));
+	$send->('E', "p2\0" . pack('N', 0));
+	$send->('E', "p1\0" . pack('N', 0));
+	$send->('S', '');
+	($types) = $recv_until->('Z');
+	is($types, '12DCDCZ',
+		'switch with a suspended portal: capture on, then the rest');
+	proto_probe($conn);
+	$conn->{close}->();
+	like(
+		depths_of($pnp, 'QueryStart', 'ExecStart', 'UtilityStart',
+			'UtilityEnd'),
+		qr/UtilityStart:\d+,UtilityEnd:\d+$/,
+		'switch with a suspended portal: the resumed execution\'s SHOW is recorded'
+	);
+}
+
+# ---------------------------------------------------------------------
+# Not ported yet (C4): (j) a schema off the search path, (l) the silent frame
+# callback, (m) parallel query at trace.  Neither depends on the drain-time
+# attribution; (f) above already shows that a parallel worker's markers are
+# right.  PL/Python counterpart of (k) is not ported either.
 # ---------------------------------------------------------------------
 
 $node->stop;

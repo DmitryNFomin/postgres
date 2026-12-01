@@ -24,6 +24,10 @@
 #    start-up transaction, one made after the reload back to off has no
 #    transaction callback;
 #  - a SET inside a transaction block takes effect at once, synchronously;
+#  - an unhook that had to wait for depth 0 (off from trace inside a block)
+#    completes at the next statement with the full off reconcile, so no
+#    transaction callback is left (B1), and off and on again inside one
+#    statement leaves nothing pending (M4);
 #  - the memory of the session is stable across the round trips.
 
 use strict;
@@ -183,6 +187,49 @@ is($S->query_safe(
 	$pending_stats,
 	'ROLLBACK TO SAVEPOINT of a SET LOCAL leaves the revert pending');
 is(state(), $OFF, '...and the commit completed it');
+
+# A deferred unhook completed by the next statement (B1).  SET off from trace
+# runs inside our own ProcessUtility frame, so the unhook of the hooks waits;
+# the next statement of the block completes it with the full reconcile, which
+# also removes the transaction callback.  Without that the callback would stay
+# registered at off, a cost in every later transaction of the session.
+$S->query_safe('SET pg_wait_event_tracing.capture = trace');
+is($S->query_safe(
+	"BEGIN; SET pg_wait_event_tracing.capture = off; SELECT 1; COMMIT; $STATE;"),
+	"1\n$OFF",
+	'SET trace; BEGIN; SET off; SELECT 1; COMMIT: no hooks, nothing pending, no transaction callback'
+);
+is(state(), $OFF, '...and the same after one more statement');
+is($S->query_safe(
+	"BEGIN; SET pg_wait_event_tracing.capture = off; COMMIT; $STATE;"),
+	$OFF, 'off to off in a block leaves the same state');
+
+# SET off from trace as the last statement of a block: nothing parses in
+# between, so the trace transaction callback's PRE_COMMIT completes the
+# unhook, and unregisters itself.
+$S->query_safe('SET pg_wait_event_tracing.capture = trace');
+is($S->query_safe(
+	"BEGIN; SET pg_wait_event_tracing.capture = off; COMMIT; $STATE;"),
+	$OFF, 'SET off as the last statement of a block: the commit completes the unhook');
+is(state(), $OFF, '...and the state stays that');
+
+# Off and on again inside one statement (M4): the unhook that the off had to
+# defer is not needed any more, and nothing is left pending for the commit.
+$node->safe_psql('postgres', q(
+CREATE FUNCTION pwet_019_offon() RETURNS int LANGUAGE plpgsql AS $body$
+BEGIN
+    PERFORM set_config('pg_wait_event_tracing.capture', 'off', false);
+    PERFORM set_config('pg_wait_event_tracing.capture', 'trace', false);
+    RETURN 1;
+END
+$body$));
+$S->query_safe('SET pg_wait_event_tracing.capture = trace');
+is($S->query_safe("SELECT pwet_019_offon(); $STATE;"),
+	"1\n$TRACE",
+	'off and on inside one statement: hooks installed, nothing pending');
+is(state(), $TRACE, '...and at the next commit no reconcile is pending');
+$S->query_safe('RESET pg_wait_event_tracing.capture');
+is(state(), $OFF, '...and a RESET then leaves nothing behind');
 
 # Reload round trips.  A backend processes a configuration reload when its
 # next command arrives, so each step polls its own state until the level

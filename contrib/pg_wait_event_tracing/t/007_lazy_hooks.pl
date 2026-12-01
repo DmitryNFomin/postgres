@@ -17,7 +17,9 @@
 #    episode reinstalls only the three;
 #  - a cluster-wide reload to trace installs the hooks in a running session
 #    at its next safe point, and a connection made after the reload does so
-#    from its start-up transaction;
+#    from its start-up transaction (here polled, so it may also have been
+#    made before the postmaster applied the reload; 019 checks the strict
+#    case);
 #  - a SET ... = off run inside a function that a traced statement is
 #    executing leaves the unhook pending until no frame of ours is on the
 #    stack.
@@ -158,7 +160,7 @@ for (my $attempts = 0;
 	usleep(100_000);
 }
 is($c_state, 'trace true true 127',
-	'a connection made after the reload has hooks from its start');
+	'a connection opened around the reload ends up at trace with its hooks (019 checks that one made after the postmaster applied it has them before its first statement)');
 
 $node->safe_psql(
 	'postgres', q(

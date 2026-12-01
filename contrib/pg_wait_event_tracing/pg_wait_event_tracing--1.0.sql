@@ -622,13 +622,18 @@ LANGUAGE C VOLATILE;
 REVOKE EXECUTE ON FUNCTION pg_wait_event_tracing_bench_drain(int4, int4) FROM PUBLIC;
 
 -- The same for the trace path: statistics accounting plus the ring write of
--- every record, on a private 4096-record ring.  Superuser only.
+-- every record, on a private ring of ring_records records (a power of two,
+-- 256 to 4194304; 4096, a cache-resident 128 KiB, by default).  The ring of a
+-- tracing backend has trace_ring_size KB (4 MiB, 131072 records, by default)
+-- and its writes stream to L3 or memory: pass that count for the real cost.
+-- Superuser only.
 CREATE FUNCTION pg_wait_event_tracing_bench_trace(
     n int4,
     k int4 DEFAULT 200,
+    ring_records int4 DEFAULT 4096,
     OUT fixed_ns_per_record float8,
     OUT random_ns_per_record float8)
 RETURNS record
 AS 'MODULE_PATHNAME', 'pg_wait_event_tracing_bench_trace'
 LANGUAGE C VOLATILE;
-REVOKE EXECUTE ON FUNCTION pg_wait_event_tracing_bench_trace(int4, int4) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION pg_wait_event_tracing_bench_trace(int4, int4, int4) FROM PUBLIC;
