@@ -2277,6 +2277,10 @@ static void
 pwet_register_xact_callback(void)
 {
 	/*
+	 * Assumes that no assign hook of this GUC runs inside CallXactCallbacks()
+	 * (in core AtEOXact_GUC() comes after the callbacks); a foreign xact
+	 * callback calling set_config() on it could remove the saved next item.
+	 *
 	 * Keep the order: the trace callback is called first.  A trace callback
 	 * that survived a pending unhook at off is registered before this one, so
 	 * it is taken out now and registered again by trace setup.
@@ -2921,7 +2925,27 @@ pwet_exit(int code, Datum arg)
 	 */
 	if (pwet_queue != NULL)
 	{
-		pwet_flush_markers();
+		/*
+		 * A consumer error in core's final drain is a FATAL inside
+		 * proc_exit(): errstart() raises it from ERROR, so the PG_CATCH of
+		 * wait_event_timing_shutdown() and the PG_FINALLY of the drain never
+		 * run, and the buffer is left with draining set and its records in
+		 * it.  The queued markers must not be written behind records that
+		 * were never delivered: drop them and count them, as the no-ring
+		 * branch of pwet_flush_markers() does.
+		 */
+		if (wait_event_report_state.buf != NULL &&
+			wait_event_report_state.buf->count > 0)
+		{
+			pwet_n_markers_dropped += pwet_queue_count;
+			pwet_queue_count = 0;
+			pwet_queue_head = 0;
+			if (pwet_identity_set)
+				pg_atomic_write_u64(&pwet_ctl[MyProcNumber].pub_markers_dropped,
+									pwet_n_markers_dropped);
+		}
+		else
+			pwet_flush_markers();
 		pwet_publish_counters();
 	}
 	if (pwet_my_ring != NULL)

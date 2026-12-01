@@ -93,10 +93,13 @@
 #       transaction after a failed statement in a savepoint, with a WITH
 #       HOLD cursor or a suspended portal already open, switched off and on
 #       again inside a function, and after errors caught while capture was
-#       off (PL/pgSQL, PL/Perl, PL/Python, when available).  The depth is
-#       counted from frames that every hook puts on error_context_stack
-#       whatever the capture level, so the first marker after the switch
-#       already has the right depth.
+#       off (PL/pgSQL, PL/Perl, when available; PL/Python is not ported).
+#       On this API the hooks push their frames on error_context_stack only
+#       while the level is trace and are installed by the switch itself, so
+#       the frames of calls that were already running at the switch are
+#       missing: depths are low until the statement that switched ends.
+#       Every expectation that differs from the earlier implementation says
+#       so where it is checked.
 #
 #   (l) the frames' error context callback is silent: messages, their
 #       CONTEXT lines and GET DIAGNOSTICS ... PG_CONTEXT are the same as on
@@ -878,6 +881,18 @@ check_sleep_bucket(
 	4, 2, 'WITH HOLD cursor materialized at commit');
 run_sql($psql7, 'CLOSE pwet_trace_hc;');
 
+# the same with drain_at_idle: the ExecEnd of the cursor is written inside
+# CommitTransaction() (PreCommit_Portals(), interrupts not yet held) and the
+# hook drains there
+run_sql($psql7, 'SET pg_wait_event_tracing.drain_at_idle = on;');
+check_sleep_bucket(
+	"BEGIN;\nDECLARE pwet_trace_hc3 CURSOR WITH HOLD FOR "
+	  . "SELECT pwet_trace_sleepy(i) FROM generate_series(1, 2) i;\n"
+	  . "COMMIT;",
+	4, 2, 'WITH HOLD cursor materialized at commit, drain_at_idle on');
+run_sql($psql7, 'CLOSE pwet_trace_hc3;');
+run_sql($psql7, 'SET pg_wait_event_tracing.drain_at_idle = off;');
+
 # FETCH from a cursor declared by an earlier statement
 check_sleep_bucket(
 	"BEGIN;\nDECLARE pwet_trace_fc CURSOR FOR "
@@ -1234,6 +1249,10 @@ sub proto_connect
 		"SELECT id FROM pg_stat_get_backend_idset() AS id "
 		  . "WHERE pg_stat_get_backend_pid(id) = $pid;");
 	$PID_OF{$pn} = $pid;
+	# a ProcNumber is reused: forget the session that had it before (it has
+	# been closed), this one is probed by proto_probe()
+	delete $SESS{$pn};
+	delete $PROBE_AT{$pn};
 	return {
 		pid => $pid,
 		pn => $pn,

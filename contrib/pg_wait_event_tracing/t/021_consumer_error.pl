@@ -320,7 +320,7 @@ $S->quit;
 # ---------------------------------------------------------------------
 SKIP:
 {
-	skip 'test entry points exist only in assert-enabled builds', 20
+	skip 'test entry points exist only in assert-enabled builds', 21
 	  unless check_pg_config('#define USE_ASSERT_CHECKING 1');
 
 	my $dpoint = 'pg-wait-event-tracing-drain-error';
@@ -452,11 +452,15 @@ SKIP:
 	# drain_at_idle on.  The catch of the ProcessUtility hook queues UtilityEnd
 	# and must not drain: the error that is in flight reaches the client, not
 	# the consumer's.  The failing statement is a DO block that arms the point
-	# itself (its own statements are nested, so no hook drains before it
-	# fails), then raises; the buffer holds the waits that ended since the
-	# last drain (the arrival of the statement at least).  One message, whose
-	# session ends with the error (the cached point would fail every later
-	# drain of it).
+	# itself, then puts 8 waits into the buffer (nested, so no hook drains
+	# before it fails, and far below the high-water mark) and raises; the
+	# buffer therefore holds records at the catch, and a drain from the catch
+	# would call the consumer and replace the error.  One message, whose
+	# session ends with the error: the cached point fails the final drain at
+	# exit too, which is a FATAL inside proc_exit() that a logged line must be
+	# all of (the queued markers are dropped by pwet_exit(), not written).
+	$node->safe_psql('postgres', 'CREATE EXTENSION IF NOT EXISTS test_wait_totals');
+	my $doffset = -s $node->logfile;
 	my ($dout, $derr);
 	IPC::Run::run(
 		[
@@ -467,6 +471,7 @@ SKIP:
 			       PERFORM pwet_test_set_interval(3600000000000);
 			       PERFORM injection_points_attach('$dpoint', 'error');
 			       PERFORM pwet_test_load_drain_error();
+			       PERFORM test_wait_totals_emit_burst(8);
 			       RAISE EXCEPTION 'the original error';
 			   END \$\$;)
 		],
@@ -476,6 +481,16 @@ SKIP:
 		'(d) the error of the failing utility statement reaches the client');
 	unlike($derr, qr/injection point/,
 		'(d) ...and not the consumer\'s: the catch does not drain');
+	ok( $node->poll_query_until(
+			'postgres',
+			"SELECT count(*) = 0 FROM pg_stat_activity WHERE application_name = 'psql'"
+		),
+		'(d) the backend is gone');
+	# a logged FATAL from the exit drain is allowed; a crash is not
+	sleep(2);
+	ok( !(slurp_file($node->logfile, $doffset) =~
+		  /TRAP|terminated by signal|all server processes terminated/),
+		'(d) no crash and no restart at the exit of the session');
 	is($node->safe_psql('postgres', 'SELECT 1'), '1', '(d) the server is up');
 }
 
