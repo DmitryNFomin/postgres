@@ -32,7 +32,24 @@ $node->safe_psql('postgres', 'CREATE EXTENSION pg_wait_event_tracing');
 my $S = $node->background_psql('postgres', on_error_stop => 0);
 $S->query_safe('SET pg_wait_event_tracing.capture = trace');
 
+my $pid = $S->query_safe('SELECT pg_backend_pid()');
+
 my $done = 0;
+
+# An Idle or IdleInTransaction marker is written only when the backend really
+# blocks in ClientRead.  If the next statement is already in the socket when
+# the backend goes to read it, there is no wait and no marker, so a step waits
+# until the backend is blocked in ClientRead before the next one is sent.
+# Same condition as idle_condition() in 012_trace_markers.pl.
+sub wait_client_read
+{
+	$node->poll_query_until(
+		'postgres', qq(
+		SELECT wait_event = 'ClientRead'
+			   AND state IN ('idle', 'idle in transaction', 'idle in transaction (aborted)')
+		FROM pg_stat_activity WHERE pid = $pid;
+	)) or die "backend $pid did not return to ClientRead";
+}
 
 sub step
 {
@@ -40,6 +57,7 @@ sub step
 	my $token = 'pwet_step_' . ++$done;
 
 	$S->query_until(qr/^$token\r?$/m, "$sql\n\\echo $token\n");
+	wait_client_read();
 }
 
 sub loop_sql
@@ -57,6 +75,8 @@ sub measure
 {
 	my ($sql) = @_;
 	my $before = $S->query_safe('SELECT max(seq) FROM pg_backend_wait_event_trace');
+	# the gap before the statement must be a real wait too
+	wait_client_read();
 
 	step($sql);
 	my $r = $S->query_safe(qq(

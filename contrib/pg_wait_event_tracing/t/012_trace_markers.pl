@@ -148,18 +148,21 @@ rsql('postgres', 'CREATE EXTENSION pg_wait_event_tracing;');
 # ---------------------------------------------------------------------
 my $psql = $node->background_psql('postgres');
 $psql->query_safe('SET pg_wait_event_tracing.capture = trace;');
+my $pid_a = $psql->query_safe('SELECT pg_backend_pid();');
 
 my $mark_a = $psql->query_safe(
 	"SELECT coalesce(max(seq), -1) FROM pg_backend_wait_event_trace;");
 $psql->query_safe('SELECT 1;');
 
-# A real, generous client-side pause: by the time this session next
-# tries to read the following message, nothing has arrived yet, so
-# secure_read() genuinely blocks in WaitEventSetWait(WAIT_EVENT_CLIENT_
-# READ) -- the only place the Idle marker is synthesized (see the file
-# header).  A couple of seconds is comfortably more than any scheduling
-# jitter on a loaded CI runner needs to be sure of that.
-sleep(2);
+# The next statement must not be in the socket when this session goes to
+# read it: wait until the backend is blocked in ClientRead, where
+# secure_read() genuinely blocks in WaitEventSetWait(WAIT_EVENT_CLIENT_READ)
+# -- the only place the Idle marker is synthesized (see the file header).
+$node->poll_query_until(
+	'postgres', qq(
+	SELECT wait_event = 'ClientRead' AND state = 'idle'
+	FROM pg_stat_activity WHERE pid = $pid_a;
+)) or die "session (a) did not wait for input";
 $psql->query_safe('SELECT 2;');
 
 my $markers_a = $psql->query_safe(
