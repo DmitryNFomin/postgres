@@ -22,14 +22,29 @@
 # session can still be cancelled, which shows that its hold-off counts are
 # sane, that no other session blocks, and that nothing crashes.
 #
-# The drain callback is throw-free and has no error path of its own; the
-# hold-off regression case of the callback (an error caught while an idle
-# backend reads its next command with query cancel held off) belongs to the
-# drain-error injection point of the statement-hook commit.
+# The drain callback is throw-free and has no error path of its own, and the
+# module installs no catch around it: core empties the buffer whatever
+# happens.  Its injection point "pg-wait-event-tracing-drain-error" sits at
+# the very start of the callback, before the in-callback flag is set, and the
+# hold-off regression is run through it:
+#
+#  - (a) the idle path: with drain_at_idle the commit of an autocommit INSERT
+#    raises a drain request that is served by secure_read() before the
+#    backend sleeps in ClientRead; the injected error ends the connection
+#    with FATAL "terminating connection because protocol synchronization was
+#    lost" (core-followups.md), the server neither crashes nor restarts, and a
+#    new session works;
+#  - (b) mid-statement: the same error inside a statement fails the
+#    statement, the session goes on, and a later pg_cancel_backend() of a
+#    pg_sleep works, which shows that the hold-off counts are sane.
+#
+# Both need the assert-build test entry points (the drain interval is set
+# from SQL by one of them).
 
 use strict;
 use warnings FATAL => 'all';
 
+use IPC::Run;
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
@@ -292,5 +307,93 @@ ok( $node->poll_query_until('postgres', aux_state('false', 'off', 'false')),
 	'and a reload back to off disables them again');
 
 $S->quit;
+
+# ---------------------------------------------------------------------
+# The drain-error injection point: hold-off regression (needs the assert-build
+# entry points).
+# ---------------------------------------------------------------------
+SKIP:
+{
+	skip 'test entry points exist only in assert-enabled builds', 8
+	  unless check_pg_config('#define USE_ASSERT_CHECKING 1');
+
+	my $dpoint = 'pg-wait-event-tracing-drain-error';
+	$node->safe_psql(
+		'postgres', q(
+		CREATE FUNCTION pwet_test_set_interval(bigint) RETURNS void
+			AS 'pg_wait_event_tracing', 'pwet_test_set_interval'
+			LANGUAGE C STRICT;
+		CREATE FUNCTION pwet_test_load_drain_error() RETURNS void
+			AS 'pg_wait_event_tracing', 'pwet_test_load_drain_error'
+			LANGUAGE C STRICT;
+		CREATE TABLE hold_off(i int);
+	));
+
+	# (a) The idle path.  One message (psql -c) runs everything in one
+	# implicit transaction: capture is switched on, an INSERT is made, and only
+	# then the injection point is attached and loaded into the backend, so
+	# nothing before it can meet the injected error.  drain_at_idle arms a zero
+	# interval at PRE_COMMIT, the wait of the commit's own WAL write raises the
+	# drain request, and secure_read() serves it before the backend sleeps in
+	# ClientRead.  A drain served between the load and the commit would fail the
+	# statement instead, so the attempt is repeated.
+	my $fatal = 0;
+	my $committed = 0;
+	for my $try (1 .. 10)
+	{
+		my $offset = -s $node->logfile;
+
+		$node->safe_psql('postgres', 'TRUNCATE hold_off');
+		my ($out, $err);
+		IPC::Run::run(
+			[
+				'psql', '-X', '-q', '-d', $node->connstr('postgres'), '-c',
+				q(SET pg_wait_event_tracing.drain_at_idle = on;
+				  SET pg_wait_event_tracing.capture = stats;
+				  INSERT INTO hold_off VALUES (1);
+				  SELECT injection_points_attach('pg-wait-event-tracing-drain-error', 'error');
+				  SELECT pwet_test_load_drain_error();)
+			],
+			'>', \$out, '2>', \$err);
+		$node->safe_psql('postgres',
+			"SELECT injection_points_detach('$dpoint')");
+		$committed = $node->safe_psql('postgres',
+			'SELECT count(*) FROM hold_off');
+		$fatal = slurp_file($node->logfile, $offset) =~
+		  /FATAL:  terminating connection because protocol synchronization was lost/;
+		last if $fatal && $committed == 1;
+	}
+	ok($fatal,
+		'(a) an error escaping a drain served on the idle path ends the connection with "protocol synchronization was lost"');
+	is($node->safe_psql('postgres', 'SELECT 1'), '1',
+		'(a) the server is up and a new session works');
+	is($committed, '1', '(a) the INSERT that raised the drain committed');
+	ok(!$node->log_contains(qr/was terminated by signal|server process .* exited|all server processes terminated/),
+		'(a) no crash and no restart');
+
+	# (b) Mid-statement, through the module's own explicit drain (a SQL reader
+	# drains its session's buffer first).  The interval is kept huge, so that
+	# no time-based request is raised afterwards: an error escaping a drain
+	# that ProcessInterrupts() serves leaves the request pending, and the idle
+	# read after the failed statement would end the session as in (a).
+	my $T = $node->background_psql('postgres', on_error_stop => 0);
+	# (with drain_at_idle every commit puts the default interval back)
+	$T->query_safe('SET pg_wait_event_tracing.drain_at_idle = off');
+	$T->query_safe('SET pg_wait_event_tracing.capture = stats');
+	$T->query_safe('SELECT pwet_test_set_interval(3600000000000)');
+	$node->safe_psql('postgres',
+		"SELECT injection_points_attach('$dpoint', 'error')");
+	$T->query_safe('SELECT pwet_test_load_drain_error()');
+	$T->query('SELECT count(*) FROM pg_stat_get_wait_event_timing(pg_backend_pid())');
+	like($T->{stderr}, qr/error triggered for injection point \Q$dpoint\E/,
+		'(b) the injected error fails the statement');
+	$T->{stderr} = '';
+	$node->safe_psql('postgres',
+		"SELECT injection_points_detach('$dpoint')");
+	is($T->query('SELECT 42'), '42', '(b) the session carries on');
+	ok(cancel_works($T), '(b) a later pg_cancel_backend() of a pg_sleep works');
+	$T->quit;
+}
+
 $node->stop;
 done_testing();

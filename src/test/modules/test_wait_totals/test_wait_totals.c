@@ -46,6 +46,7 @@ PG_MODULE_MAGIC;
 
 PG_FUNCTION_INFO_V1(test_wait_totals_event_key);
 PG_FUNCTION_INFO_V1(test_wait_totals_emit);
+PG_FUNCTION_INFO_V1(test_wait_totals_emit_burst);
 PG_FUNCTION_INFO_V1(test_wait_totals_emit_row);
 PG_FUNCTION_INFO_V1(test_wait_totals_emit_then_cpu);
 PG_FUNCTION_INFO_V1(test_wait_totals_bgworker);
@@ -220,6 +221,28 @@ test_wait_totals_emit(PG_FUNCTION_ARGS)
 
 	twt_check_count(n, spin_us);
 	twt_emit(n, spin_us);
+	PG_RETURN_VOID();
+}
+
+/*
+ * test_wait_totals_emit_burst(n): n pairs back to back with no interrupt
+ * check in between, so that nothing can drain the process's local buffer
+ * while they complete: what does not fit it is dropped.
+ */
+Datum
+test_wait_totals_emit_burst(PG_FUNCTION_ARGS)
+{
+	int32		n = PG_GETARG_INT32(0);
+	uint32		ev;
+	int32		i;
+
+	twt_check_count(n, 0);
+	ev = twt_get_event();
+	for (i = 0; i < n; i++)
+	{
+		pgstat_report_wait_start(ev);
+		pgstat_report_wait_end();
+	}
 	PG_RETURN_VOID();
 }
 

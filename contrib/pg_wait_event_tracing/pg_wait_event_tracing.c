@@ -172,6 +172,7 @@ PG_FUNCTION_INFO_V1(pg_wait_event_tracing_capacity);
 PG_FUNCTION_INFO_V1(pg_wait_event_tracing_hooks_installed);
 PG_FUNCTION_INFO_V1(pg_wait_event_tracing_get_processes);
 PG_FUNCTION_INFO_V1(pg_wait_event_tracing_bench_drain);
+PG_FUNCTION_INFO_V1(pg_wait_event_tracing_bench_trace);
 PG_FUNCTION_INFO_V1(pg_get_backend_wait_event_trace);
 PG_FUNCTION_INFO_V1(pg_get_wait_event_trace);
 PG_FUNCTION_INFO_V1(pg_stat_clear_orphaned_wait_event_rings);
@@ -1660,12 +1661,19 @@ pwet_account_batch(const WaitEventRecord *records, int nrecords,
  * The drain callback.  Throw-free: the payload and ring are attached by
  * reconcile, so this only accounts the batch.  With no payload (not attached
  * yet, released, or the process is exiting) the batch is dropped.  The
+ * injection point for a consumer error comes first, before pwet_in_callback
+ * is set, so an error escaping from it cannot leave the flag set; the
  * callback has no PG_TRY (core's own handler empties the buffer).
  */
 static void
 pwet_drain_cb(const WaitEventRecord *records, int nrecords,
 			  uint64 dropped_count, uint64 dropped_ns, void *arg)
 {
+#ifdef USE_ASSERT_CHECKING
+	/* a cache probe per batch: not in a build without assertions */
+	INJECTION_POINT_CACHED("pg-wait-event-tracing-drain-error", NULL);
+#endif
+
 	if (unlikely(pwet_my_stats == NULL))
 		return;
 
@@ -2292,6 +2300,10 @@ pwet_reconcile_steps(void)
 			}
 			pwet_identity_publish();
 
+#ifdef USE_ASSERT_CHECKING
+			/* test points the drain callback runs through the cache */
+			INJECTION_POINT_LOAD("pg-wait-event-tracing-drain-error");
+#endif
 			pgstat_register_wait_event_consumer(pwet_drain_cb, NULL);
 			pwet_registered = true;
 			pwet_we_enabled_timing = false;
@@ -3983,6 +3995,16 @@ pg_wait_event_tracing_bench_drain(PG_FUNCTION_ARGS)
 	return pwet_bench_common(fcinfo, false);
 }
 
+/*
+ * pg_wait_event_tracing_bench_trace(n, k, ...): the same measurement for the
+ * trace path (statistics accounting plus the ring write of every record, with
+ * an empty marker queue) on a private 4096-record ring.
+ */
+Datum
+pg_wait_event_tracing_bench_trace(PG_FUNCTION_ARGS)
+{
+	return pwet_bench_common(fcinfo, true);
+}
 
 /* ----------------------------------------------------------------------
  * Module initialization
@@ -4098,6 +4120,8 @@ PG_FUNCTION_INFO_V1(pwet_test_new_tranches);
 PG_FUNCTION_INFO_V1(pwet_test_waits);
 PG_FUNCTION_INFO_V1(pwet_test_set_interval);
 PG_FUNCTION_INFO_V1(pwet_test_kind_registered);
+PG_FUNCTION_INFO_V1(pwet_test_load_drain_error);
+PG_FUNCTION_INFO_V1(pwet_test_fill_registry);
 
 #define PWET_TEST_CHECK(cond) \
 	do { \
@@ -4362,6 +4386,40 @@ Datum
 pwet_test_kind_registered(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_BOOL(pgstat_get_kind_info(PWET_PGSTAT_KIND) != NULL);
+}
+
+static void
+pwet_test_noop_cb(const WaitEventRecord *records, int nrecords,
+				  uint64 dropped_count, uint64 dropped_ns, void *arg)
+{
+}
+
+/*
+ * pwet_test_fill_registry(n int): register n no-op consumers (distinct
+ * arguments) with core, to fill its registry (WAIT_EVENT_MAX_CONSUMERS).
+ */
+Datum
+pwet_test_fill_registry(PG_FUNCTION_ARGS)
+{
+	int			n = PG_GETARG_INT32(0);
+	int			i;
+
+	for (i = 1; i <= n; i++)
+		pgstat_register_wait_event_consumer(pwet_test_noop_cb,
+											(void *) (intptr_t) i);
+	PG_RETURN_VOID();
+}
+
+/*
+ * pwet_test_load_drain_error(): load the drain-error injection point into
+ * this backend's cache, for a test that attaches the point after capture was
+ * switched on (reconcile loads it only when it registers the consumer).
+ */
+Datum
+pwet_test_load_drain_error(PG_FUNCTION_ARGS)
+{
+	INJECTION_POINT_LOAD("pg-wait-event-tracing-drain-error");
+	PG_RETURN_VOID();
 }
 
 #endif							/* USE_ASSERT_CHECKING */

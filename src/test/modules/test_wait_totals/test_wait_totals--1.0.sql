@@ -24,6 +24,18 @@ AS 'MODULE_PATHNAME', 'test_wait_totals_emit'
 LANGUAGE C STRICT VOLATILE PARALLEL SAFE;
 
 --
+-- test_wait_totals_emit_burst(n)
+--
+-- n pairs back to back with no interrupt check in between: a process that
+-- buffers its waits drains only afterwards, so what does not fit the buffer
+-- is dropped.
+--
+CREATE FUNCTION test_wait_totals_emit_burst(n int)
+RETURNS void
+AS 'MODULE_PATHNAME', 'test_wait_totals_emit_burst'
+LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
+
+--
 -- test_wait_totals_emit_row(n, spin_us)
 --
 -- As above, but returns 1 when it ran in a parallel worker and 0 otherwise.

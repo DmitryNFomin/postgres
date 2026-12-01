@@ -620,3 +620,15 @@ RETURNS record
 AS 'MODULE_PATHNAME', 'pg_wait_event_tracing_bench_drain'
 LANGUAGE C VOLATILE;
 REVOKE EXECUTE ON FUNCTION pg_wait_event_tracing_bench_drain(int4, int4) FROM PUBLIC;
+
+-- The same for the trace path: statistics accounting plus the ring write of
+-- every record, on a private 4096-record ring.  Superuser only.
+CREATE FUNCTION pg_wait_event_tracing_bench_trace(
+    n int4,
+    k int4 DEFAULT 200,
+    OUT fixed_ns_per_record float8,
+    OUT random_ns_per_record float8)
+RETURNS record
+AS 'MODULE_PATHNAME', 'pg_wait_event_tracing_bench_trace'
+LANGUAGE C VOLATILE;
+REVOKE EXECUTE ON FUNCTION pg_wait_event_tracing_bench_trace(int4, int4) FROM PUBLIC;
