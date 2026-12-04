@@ -2893,7 +2893,8 @@ pwet_reconcile_steps(void)
 			/*
 			 * On every reconcile at trace, so that a changed
 			 * trace_buffer_records takes effect at the next one (core drains
-			 * before it reallocates).
+			 * before it reallocates); a reload that changes it marks a
+			 * reconcile pending (pwet_assign_trace_buffer_records()).
 			 */
 			pwet_resize_buffer(cap);
 			pwet_trace_setup();
@@ -3110,6 +3111,26 @@ pwet_check_trace_ring_size(int *newval, void **extra, GucSource source)
 		return false;
 	}
 	return true;
+}
+
+/*
+ * Assign hook of trace_buffer_records (PGC_SIGHUP).  A process already at
+ * trace takes a changed capacity at its next reconcile point (core drains the
+ * old buffer before it reallocates, which reconcile then does), so the change
+ * is only marked pending here: an assign hook of a reload is not a point
+ * where this module drains.  At off and stats, and wherever timing is not
+ * ours to resize, the capacity is not used and nothing happens; the next
+ * switch to trace reads the setting.
+ */
+static void
+pwet_assign_trace_buffer_records(int newval, void *extra)
+{
+	if (pwet_level == PWET_CAPTURE_TRACE && pwet_we_enabled_timing &&
+		newval != pwet_buf_cap)
+	{
+		pwet_reconcile_pending = true;
+		pwet_publish_flags();
+	}
 }
 
 /*
@@ -4745,7 +4766,7 @@ _PG_init(void)
 							PGC_SIGHUP,
 							GUC_NOT_IN_SAMPLE,
 							NULL,
-							NULL,
+							pwet_assign_trace_buffer_records,
 							NULL);
 	DefineCustomIntVariable("pg_wait_event_tracing.trace_ring_size",
 							"Per-backend trace ring size.",
