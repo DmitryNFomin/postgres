@@ -1,8 +1,7 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
-# STATUS on the drain-callback API: sections (a)-(i) and (k) below are ported
-# (see the probe helpers); (j), (l), (m) and the PL/Python part of (k) are
-# listed at the end as not ported yet (C4).
+# STATUS on the drain-callback API: every section (a)-(m) below is ported
+# (see the probe helpers).
 #
 # pg_wait_event_tracing: two marker-set corners the module's own regress
 # test (sql/pg_wait_event_tracing_trace.sql) deliberately does not cover,
@@ -93,7 +92,7 @@
 #       transaction after a failed statement in a savepoint, with a WITH
 #       HOLD cursor or a suspended portal already open, switched off and on
 #       again inside a function, and after errors caught while capture was
-#       off (PL/pgSQL, PL/Perl, when available; PL/Python is not ported).
+#       off (PL/pgSQL, PL/Perl, PL/Python, when available).
 #       On this API the hooks push their frames on error_context_stack only
 #       while the level is trace and are installed by the switch itself, so
 #       the frames of calls that were already running at the switch are
@@ -1727,6 +1726,53 @@ $body$;
 	quit_s($sk);
 }
 
+# PL/Python catches a COMMIT that failed in a deferred trigger's nested query
+# while capture was off, then switches capture on, inside a CALL.  As in the
+# CALL case above, the depths are executor depths: the CALL's utility frame
+# was never pushed (it does not count for them anyway), and the function the
+# procedure calls after the switch runs its own statement at depth 1.
+SKIP:
+{
+	skip 'PL/Python is not available', 2
+	  unless $node->safe_psql('postgres',
+		"SELECT count(*) FROM pg_available_extensions WHERE name = 'plpython3u';"
+	  ) eq '1';
+
+	$node->safe_psql(
+		'postgres', q(
+CREATE EXTENSION plpython3u;
+CREATE TABLE pwet_trace_dc (a int);
+CREATE FUNCTION pwet_trace_dc_fail() RETURNS trigger LANGUAGE plpgsql
+AS $body$
+BEGIN
+    PERFORM 1 / d FROM pwet_trace_divzero_rows;
+    RETURN NULL;
+END
+$body$;
+CREATE CONSTRAINT TRIGGER pwet_trace_dc_t AFTER INSERT ON pwet_trace_dc
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION pwet_trace_dc_fail();
+CREATE PROCEDURE pwet_trace_py() LANGUAGE plpython3u AS $body$
+plpy.execute("INSERT INTO pwet_trace_dc VALUES (1)")
+try:
+    plpy.commit()
+except plpy.SPIError:
+    pass
+plpy.execute("SELECT set_config('pg_wait_event_tracing.capture', 'trace', false)")
+plpy.execute("SELECT pg_sleep(0.01)")
+plpy.execute("SELECT pwet_trace_sleepy(1)")
+$body$;
+));
+	($sk, $pnk) = off_session();
+	is(run_sql($sk, "CALL pwet_trace_py();\nSELECT pwet_trace_sleepy(1);"),
+		'', 'PL/Python, failed commit caught with capture off: no error');
+	wait_for_marker($pnk, 'Idle', -1);
+	is( depths_of($pnk, 'ExecStart'),
+		'ExecStart:0,ExecStart:0,ExecStart:1,ExecStart:0,ExecStart:1',
+		'PL/Python, failed commit caught with capture off, then on: depths');
+	quit_s($sk);
+}
+
 # Switched on between two Executes of a suspended portal, from another
 # portal of the same transaction: the resumed execution's SQL is nested
 # (the portal's executor started after the switch ... no: before it, so its
@@ -1768,11 +1814,324 @@ SKIP:
 }
 
 # ---------------------------------------------------------------------
-# Not ported yet (C4): (j) a schema off the search path, (l) the silent frame
-# callback, (m) parallel query at trace.  Neither depends on the drain-time
-# attribution; (f) above already shows that a parallel worker's markers are
-# right.  PL/Python counterpart of (k) is not ported either.
+# (j) the extension in a schema that is not on the search path: the
+# by-statement function reaches its own objects through @extschema@.  The
+# ring is that of a session that has ended (it needs no probe), read by a
+# plain query: the probe filter of rsql() names the functions unqualified.
 # ---------------------------------------------------------------------
+{
+	my $sj = $node->background_psql('postgres');
+	$sj->query_safe('SET pg_wait_event_tracing.capture = trace;');
+	my ($pidj, $pnj) = ids_of($sj);
+	$sj->query_safe('SELECT pg_sleep(0.01);');
+	quit_s($sj);
+	$node->poll_query_until('postgres',
+		"SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $pidj);")
+	  or die "backend $pidj did not exit";
+
+	$node->safe_psql('postgres', 'CREATE DATABASE pwet_schema_db;');
+	$node->safe_psql('pwet_schema_db',
+		'CREATE SCHEMA pwet_ext; '
+		  . 'CREATE EXTENSION pg_wait_event_tracing SCHEMA pwet_ext;');
+	is( $node->safe_psql(
+			'pwet_schema_db', qq(
+			SET search_path = '';
+			SELECT count(*) > 0
+			FROM pwet_ext.pg_wait_event_trace_by_statement($pnj);
+		)),
+		't',
+		'by_statement() works with its schema off the search path');
+}
+
+# ---------------------------------------------------------------------
+# (l) the frames' callback adds nothing to any message: the same script
+# gives the same output with and without the module, at every level (the
+# frames are pushed at trace only, so off and stats push none at all)
+# ---------------------------------------------------------------------
+my $plain = PostgreSQL::Test::Cluster->new('plain');
+$plain->init;
+$plain->append_conf('postgresql.conf', "debug_parallel_query = off\n");
+$plain->start;
+
+my $ctx_setup = q(
+CREATE TABLE pwet_ctx_rows (d int);
+INSERT INTO pwet_ctx_rows VALUES (1), (0);
+CREATE FUNCTION pwet_ctx_inner() RETURNS text LANGUAGE plpgsql AS $body$
+DECLARE
+    c text;
+BEGIN
+    RAISE NOTICE 'inner notice';
+    GET DIAGNOSTICS c = PG_CONTEXT;
+    RETURN c;
+END
+$body$;
+CREATE FUNCTION pwet_ctx_outer() RETURNS text LANGUAGE plpgsql AS $body$
+DECLARE
+    c text;
+BEGIN
+    SELECT pwet_ctx_inner() INTO c;
+    RETURN c;
+END
+$body$;
+CREATE FUNCTION pwet_ctx_err() RETURNS int LANGUAGE plpgsql AS $body$
+BEGIN
+    PERFORM 1 / d FROM pwet_ctx_rows;
+    RETURN 1;
+END
+$body$;
+CREATE PROCEDURE pwet_ctx_proc() LANGUAGE plpgsql AS $body$
+BEGIN
+    EXECUTE 'SELECT pwet_ctx_err()';
+END
+$body$;
+);
+my $ctx_script = q(
+SELECT pwet_ctx_outer();
+SELECT pwet_ctx_err();
+CALL pwet_ctx_proc();
+DO $body$
+BEGIN
+    PERFORM pwet_ctx_err();
+EXCEPTION WHEN division_by_zero THEN
+    RAISE NOTICE 'caught: %', SQLERRM;
+END
+$body$;
+);
+$node->safe_psql('postgres', $ctx_setup);
+$plain->safe_psql('postgres', $ctx_setup);
+# The capture setting is part of the script on both servers, so that the
+# line numbers psql prints are the same; on the server without the module
+# it only sets a placeholder.
+my (undef, $plain_out, $plain_err) = $plain->psql('postgres',
+	"SET pg_wait_event_tracing.capture = trace;\n$ctx_script",
+	on_error_stop => 0);
+like(
+	$plain_out,
+	qr/PL\/pgSQL function pwet_ctx_inner\(\) line \d+ at GET DIAGNOSTICS/,
+	'silent callback: the reference output has a PG_CONTEXT stack');
+like(
+	$plain_err,
+	qr/CONTEXT:.*\n.*PL\/pgSQL function pwet_ctx_err\(\)/,
+	'silent callback: the reference errors have CONTEXT lines');
+foreach my $level ('off', 'stats', 'trace')
+{
+	my (undef, $out, $err) = $node->psql('postgres',
+		"SET pg_wait_event_tracing.capture = $level;\n$ctx_script",
+		on_error_stop => 0);
+	is($out, $plain_out, "silent callback, capture $level: same output");
+	is($err, $plain_err, "silent callback, capture $level: same messages");
+}
+$plain->stop;
+
+# ---------------------------------------------------------------------
+# (m) parallel query with capture = trace
+#
+# The worker functions raise their NOTICE or ERROR only in a process other
+# than the leader (the leader's pid is passed in), and the leader does not
+# run the plan itself (parallel_leader_participation = off), so a message
+# in the output proves that a worker ran this very execution and that its
+# message was relayed through the error context stack saved in the
+# parallel context.  Without one (no worker could be started, or the plan
+# was not parallel), the case is skipped, not passed.  Each case's markers
+# are read after its session has been probed (see above): the case's own
+# markers, then the Idle of the pause after it.
+# ---------------------------------------------------------------------
+$node->safe_psql(
+	'postgres', q(
+CREATE TABLE pwet_trace_par (a int);
+INSERT INTO pwet_trace_par SELECT generate_series(1, 20000);
+ANALYZE pwet_trace_par;
+CREATE FUNCTION pwet_trace_wnotice(i int, leader int) RETURNS int
+LANGUAGE plpgsql PARALLEL SAFE AS $body$
+BEGIN
+    IF pg_backend_pid() <> leader AND i % 5000 = 0 THEN
+        RAISE NOTICE 'pwet worker notice %', i;
+    END IF;
+    RETURN i;
+END
+$body$;
+CREATE FUNCTION pwet_trace_werr(i int, leader int) RETURNS int
+LANGUAGE plpgsql PARALLEL SAFE AS $body$
+BEGIN
+    IF pg_backend_pid() <> leader AND i % 1000 = 0 THEN
+        RAISE EXCEPTION 'pwet worker error %', i
+            USING ERRCODE = 'division_by_zero';
+    END IF;
+    RETURN i;
+END
+$body$;
+CREATE FUNCTION pwet_trace_par_catch(leader int) RETURNS int
+LANGUAGE plpgsql AS $body$
+BEGIN
+    BEGIN
+        PERFORM count(pwet_trace_werr(a, leader)) FROM pwet_trace_par;
+    EXCEPTION WHEN division_by_zero THEN
+        RAISE NOTICE 'pwet caught: %', SQLERRM;
+    END;
+    PERFORM pg_sleep(0.01);
+    RETURN 1;
+END
+$body$;
+));
+my $par_settings =
+	"SET parallel_setup_cost = 0;\nSET parallel_tuple_cost = 0;\n"
+  . "SET min_parallel_table_scan_size = 0;\n"
+  . "SET max_parallel_workers_per_gather = 2;\n"
+  . "SET parallel_leader_participation = off;\n";
+my $no_worker = 'no parallel worker ran this execution (none could be '
+  . 'started, or the plan was not parallel)';
+my $psqlm = $node->background_psql('postgres', on_error_stop => 0);
+my ($pidm, $pnm) = ids_of($psqlm);
+run_sql($psqlm, $par_settings . 'SET pg_wait_event_tracing.capture = trace;');
+
+# The lines of $err that match none of the patterns in @allowed (a psql
+# message line, or a CONTEXT line and its continuations).  A case may skip
+# for want of workers only when its output is empty: any other message (a
+# worker that failed to start, say) fails it.
+sub unexpected_lines
+{
+	my ($err, @allowed) = @_;
+	my @rest;
+	foreach my $line (split /\r?\n/, $err)
+	{
+		push @rest, $line unless grep { $line =~ $_ } @allowed;
+	}
+	return join("\n", @rest);
+}
+my $ctx_worker = qr/^\s*parallel worker$/;
+
+# Run $sql in session m; return its stderr and the markers it wrote (with
+# depths, only those named in @only), up to the Idle of the pause after it.
+sub par_run
+{
+	my ($sql, @only) = @_;
+	my $m = idle_mark($pnm);
+	my $err = run_sql($psqlm, $sql);
+	wait_for_marker($pnm, 'Idle', $m);
+	return ($err, markers_after($pnm, $m, 1, @only));
+}
+
+# run to the end: the leader reads the workers' notices while it runs the
+# plan and when it shuts the Gather down
+my @notice_lines = (
+	qr/^psql:<stdin>:[0-9]+: NOTICE:  pwet worker notice [0-9]+$/,
+	qr/^CONTEXT:  PL\/pgSQL function pwet_trace_wnotice\(integer,integer\) line [0-9]+ at RAISE$/,
+	$ctx_worker);
+my ($err, $mk_par) =
+  par_run("SELECT count(pwet_trace_wnotice(a, $pidm)) FROM pwet_trace_par;");
+is(unexpected_lines($err, @notice_lines),
+	'', 'parallel, to the end: no output but worker notices');
+SKIP:
+{
+	skip "parallel, to the end: $no_worker", 2
+	  unless $err =~ /pwet worker notice/;
+	unlike($err, qr/ERROR|WARNING/,
+		'parallel, to the end: worker notices, no error');
+	is($mk_par, 'QueryStart:0,ExecStart:0,ExecEnd:0,TxnCommit:0,Idle:0',
+		'parallel, to the end: one top-level statement');
+}
+
+# under LIMIT: the Gather is shut down within the same ExecutorRun
+($err, $mk_par) = par_run("SELECT pwet_trace_wnotice(a, $pidm) FROM pwet_trace_par "
+	  . "WHERE a % 5000 = 0 LIMIT 2;");
+is(unexpected_lines($err, @notice_lines),
+	'', 'parallel, under LIMIT: no output but worker notices');
+SKIP:
+{
+	skip "parallel, under LIMIT: $no_worker", 2
+	  unless $err =~ /pwet worker notice/;
+	unlike($err, qr/ERROR|WARNING/,
+		'parallel, under LIMIT: worker notices, no error');
+	is($mk_par, 'QueryStart:0,ExecStart:0,ExecEnd:0,TxnCommit:0,Idle:0',
+		'parallel, under LIMIT: one top-level statement');
+}
+
+# the same query in a cursor fetched in pieces: a DECLARE gets no parallel
+# plan, so no worker runs it; its markers are those of a cursor
+($err, $mk_par) = par_run(
+	"BEGIN;\nDECLARE pwet_trace_pc CURSOR FOR "
+	  . "SELECT pwet_trace_wnotice(a, $pidm) FROM pwet_trace_par;\n"
+	  . "FETCH 2 FROM pwet_trace_pc;\nFETCH 3 FROM pwet_trace_pc;\n"
+	  . "CLOSE pwet_trace_pc;\nCOMMIT;",
+	'ExecStart', 'ExecEnd', 'UtilityStart', 'UtilityEnd');
+is($err, '', 'cursor over the parallel query: no worker message, no error');
+is( $mk_par,
+	'UtilityStart:0,UtilityEnd:0,UtilityStart:0,ExecStart:0,UtilityEnd:0,'
+	  . 'UtilityStart:0,UtilityEnd:0,UtilityStart:0,UtilityEnd:0,'
+	  . 'UtilityStart:0,ExecEnd:0,UtilityEnd:0,UtilityStart:0,UtilityEnd:0',
+	'cursor over the parallel query: every marker at depth 0');
+
+# a worker's error, caught by an EXCEPTION block around the parallel query:
+# the function's next statement is nested, the next query top-level
+($err, $mk_par) =
+  par_run("SELECT pwet_trace_par_catch($pidm);\nSELECT 1;", 'ExecStart');
+# no ERROR may escape, also when the catch happened
+is( unexpected_lines(
+		$err,
+		qr/^psql:<stdin>:[0-9]+: NOTICE:  pwet caught: pwet worker error [0-9]+$/,
+		qr/^CONTEXT:  PL\/pgSQL function pwet_trace_par_catch\(integer\) line [0-9]+ at RAISE$/
+	),
+	'',
+	'parallel, caught worker error: no output but the catch\'s notice');
+SKIP:
+{
+	skip "parallel, caught worker error: $no_worker", 1
+	  unless $err =~ /pwet caught: pwet worker error/;
+	is($mk_par, 'ExecStart:0,ExecStart:1,ExecStart:1,ExecStart:0',
+		'parallel, caught worker error: depths 0, 1, 1, then 0');
+}
+
+# a worker's error that ends the statement
+($err, $mk_par) = par_run(
+	"SELECT count(pwet_trace_werr(a, $pidm)) FROM pwet_trace_par;\nSELECT 1;",
+	'ExecStart');
+is( unexpected_lines(
+		$err,
+		qr/^psql:<stdin>:[0-9]+: ERROR:  pwet worker error [0-9]+$/,
+		qr/^CONTEXT:  PL\/pgSQL function pwet_trace_werr\(integer,integer\) line [0-9]+ at RAISE$/,
+		$ctx_worker),
+	'',
+	'parallel, worker error: no output but the worker\'s error');
+SKIP:
+{
+	skip "parallel, worker error: $no_worker", 1
+	  unless $err =~ /ERROR:  pwet worker error/;
+	is($mk_par, 'ExecStart:0,ExecStart:0',
+		'parallel, worker error: the next statement at depth 0');
+}
+quit_s($psqlm);
+
+# a portal whose plan has a Gather, fetched in pieces by Executes with a
+# row limit: the executor runs it without workers then, so there is no
+# worker notice (no 'N' message) at all
+SKIP:
+{
+	skip $proto_skip, 2 unless $proto_ok;
+
+	my $conn = proto_connect();
+	my ($send, $recv_until, $pnp) =
+	  ($conn->{send}, $conn->{recv_until}, $conn->{pn});
+	$send->('Q', $par_settings . "SET pg_wait_event_tracing.capture = trace;\0");
+	$recv_until->('Z');
+	my $mp = proto_probe($conn);
+	$send->('P',
+		"\0SELECT pwet_trace_wnotice(a, $conn->{pid}) FROM pwet_trace_par\0"
+		  . pack('n', 0));
+	$send->('B', "\0\0" . pack('n n n', 0, 0, 0));
+	$send->('E', "\0" . pack('N', 2));
+	$send->('E', "\0" . pack('N', 2));
+	$send->('E', "\0" . pack('N', 0));
+	$send->('S', '');
+	my ($types) = $recv_until->('Z');
+	like($types, qr/^12DDsDDsD{19996}CZ$/,
+		'parallel plan fetched in pieces: 2 rows, 2 rows, the rest, no worker message'
+	);
+	proto_probe($conn);
+	$conn->{close}->();
+	is(markers_after($pnp, $mp, 1, 'ExecStart', 'ExecEnd'),
+		'ExecStart:0,ExecEnd:0',
+		'parallel plan fetched in pieces: one top-level execution');
+}
 
 $node->stop;
 
