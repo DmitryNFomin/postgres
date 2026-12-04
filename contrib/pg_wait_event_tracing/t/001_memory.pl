@@ -13,6 +13,17 @@
 # area "pg_wait_event_tracing_stats" -- across a sequence of sessions
 # enabling and disabling capture, and checks it stays within the
 # sparse-design bounds instead of scaling with max_connections.
+#
+# Bounds with lifetime ledgers (re-derived): a ProcNumber that captures also
+# gets a ledger in the same DSA area, 16 bytes per flat event plus 24 bytes
+# per tranche cell (about 20 KiB at the default max_tranches), allocated at
+# its first capture and never freed.  A server whose processes never capture
+# has no ledger and no area at all (the first check below, and 018).  So one
+# capturing backend still stays far below the dense design's bound, a second
+# one adds its payload and its ledger (well under 512 KiB), and a third one,
+# with a ProcNumber that has no ledger yet, adds a ledger of about 20 KiB that
+# fits the area's existing segment, while it reuses the payload a backend
+# freed at off: the area does not grow.
 
 use strict;
 use warnings FATAL => 'all';
@@ -70,9 +81,9 @@ cmp_ok($after_s1 - $baseline, '<', 4 * $MiB,
 	"one capturing backend's footprint stays well under the dense "
 	  . "design's per-max_connections bound");
 
-# A second session enabling stats should only need its own payload
-# (already sized well under 512 KiB), not another whole DSA segment on
-# top of the first.
+# A second session enabling stats should only need its own payload and
+# its ledger (together well under 512 KiB), not another whole DSA segment
+# on top of the first.
 my $s2 = $node->background_psql('postgres');
 $s2->query_safe("SET pg_wait_event_tracing.capture = stats;");
 # The payload is attached by the drain callback, which runs when the
@@ -90,8 +101,8 @@ is( $node->safe_psql(
 
 my $after_s2 = pwet_footprint();
 cmp_ok($after_s2 - $after_s1, '<', 512 * $KiB,
-	"a second capturing backend adds only its own payload, not another "
-	  . "DSA segment");
+	"a second capturing backend adds only its own payload and ledger, not "
+	  . "another DSA segment");
 
 # Turning capture off releases the first backend's payload; its pid
 # must disappear from the view even though nothing else about the

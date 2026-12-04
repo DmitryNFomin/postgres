@@ -111,6 +111,21 @@
  * would write markers before records that are still buffered); xact
  * callbacks run with interrupts held and only queue.
  *
+ * Lifetime ledgers.  Besides the payload, which a reset clears and which is
+ * freed when its process stops capturing, every ProcNumber that has ever
+ * captured has a ledger: the number and total time of every wait it
+ * accounted, per flat event and per LWLock tranche, plus overflow and
+ * dropped pairs and the number of transactions that ended while capturing.
+ * A ledger is allocated in the stats DSA area by reconcile, the first time a
+ * process with that ProcNumber captures, and is never cleared or freed while
+ * the server runs, so its successors keep adding to it and the sum of all
+ * ledgers covers processes that have exited.  A server whose processes never
+ * capture has none.  The drain callback updates it inside one changecount
+ * bracket per batch; transaction ends are counted in a backend-local pending
+ * counter that is added in the bracket of the next batch (or at an off or at
+ * exit), and dropped, never added later, if the process is forced off after
+ * a failed attach.
+ *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *
  * IDENTIFICATION
@@ -121,6 +136,7 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "access/xact.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_type_d.h"
@@ -152,6 +168,7 @@
 #include "utils/dsa.h"
 #include "utils/guc.h"
 #include "utils/injection_point.h"
+#include "utils/numeric.h"
 #include "utils/pgstat_internal.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
@@ -314,6 +331,57 @@ typedef struct PwetStats
 } PwetStats;
 
 /*
+ * Lifetime ledger of one ProcNumber, in the stats DSA area (see the header
+ * comment).  The header is followed by nflat PwetTotal pairs, one per dense
+ * event index (the payload's index), and by hash_size dictionary cells for
+ * LWLock tranches: an admitted tranche keeps its cell for good, and up to
+ * max_tranches are admitted; the others go to the LWLock overflow pair.
+ *
+ * Single writer: the process that owns the ProcNumber, and only between the
+ * attach in reconcile and its exit callback, which runs before ProcKill()
+ * releases the ProcNumber.  A writer brackets its updates with changecount
+ * (odd while it writes), once per batch.  A reader copies the whole ledger
+ * without a lock and accepts the copy only if changecount was even and
+ * unchanged around it (pwet_ledger_read()), which also protects the 64-bit
+ * fields on 32-bit platforms; it assumes it is not descheduled across 2^31
+ * brackets of one ledger.  A counter that would exceed what a bigint holds
+ * makes the ledger invalid (sticky) instead of wrapping.
+ */
+typedef struct PwetTotal
+{
+	uint64		calls;
+	uint64		total_ns;
+} PwetTotal;
+
+/* One dictionary cell; tranche_plus1 == 0: empty */
+typedef struct PwetLedgerCell
+{
+	uint32		tranche_plus1;
+	uint32		pad;
+	PwetTotal	total;
+} PwetLedgerCell;
+
+typedef struct PwetLedger
+{
+	pg_atomic_uint32 changecount;
+	uint32		invalid;		/* sticky: a counter would exceed bigint */
+	uint32		invalid_events; /* updates refused, saturating */
+	uint32		num_used;		/* dictionary cells in use */
+	int32		nflat;			/* dimensions, for readers to check */
+	int32		hash_size;
+	PwetTotal	lwlock_overflow;	/* tranches that did not fit */
+	PwetTotal	flat_overflow;	/* events outside the flat table */
+	PwetTotal	dropped;		/* waits core dropped (buffer full) */
+	uint64		xact_commit;	/* transactions ended while capturing */
+	uint64		xact_abort;
+	uint64		xact_prepare;
+} PwetLedger;
+
+#define PWET_XACT_COMMIT 0
+#define PWET_XACT_ABORT 1
+#define PWET_XACT_PREPARE 2
+
+/*
  * Trace ring.  Record types: 0 wait, 1 QueryStart, 3 ExecStart, 4 ExecEnd,
  * 5 UtilityStart, 6 UtilityEnd, 7 TxnCommit, 8 TxnAbort, 9 Idle,
  * 10 IdleInTransaction, 11 Dropped (type 2 is unused, as in the earlier
@@ -418,6 +486,13 @@ typedef struct PwetSlot
 	pg_atomic_uint64 pub_markers_dropped;
 
 	/*
+	 * The lifetime ledger of this ProcNumber, set once by the first process
+	 * with this ProcNumber that captures (under pwet_lock) and never changed
+	 * or freed afterwards.
+	 */
+	dsa_pointer ledger_ptr;
+
+	/*
 	 * The trace ring has its own ownership token: on exit it is orphaned, not
 	 * freed, and keeps its producer's identity until a successor reclaims it
 	 * or an administrator sweeps it.  Protected by pwet_lock; the unlocked
@@ -504,6 +579,18 @@ static uint32 pwet_hooks_installed = 0; /* bitmask of statement hooks */
 static bool pwet_subxact_registered = false;
 static int	pwet_buf_cap = 0;	/* capacity we asked core for */
 static PwetStats *pwet_my_stats = NULL; /* payload attached */
+
+/*
+ * The ledger this process writes: attached by reconcile before the payload
+ * (so a payload never exists without it) and let go after it; closed for
+ * good at exit.  Transaction ends counted since the last batch wait in
+ * pwet_pending_xact until a bracket adds them.
+ */
+static PwetLedger *pwet_my_ledger = NULL;
+static bool pwet_ledger_closed = false;
+static int	pwet_ledger_hash_size = 0;
+static uint64 pwet_pending_xact[3];
+static bool pwet_xact_pending = false;
 static PwetTraceState *pwet_my_ring = NULL; /* trace ring attached */
 static dsa_pointer pwet_attaching_ring_ptr = InvalidDsaPointer;
 static uint32 pwet_trace_records_per_ring = 0;
@@ -888,6 +975,7 @@ pwet_shmem_startup(void)
 			pg_atomic_init_u64(&s->pub_dropped_waits, 0);
 			pg_atomic_init_u64(&s->pub_dropped_ns, 0);
 			pg_atomic_init_u64(&s->pub_markers_dropped, 0);
+			s->ledger_ptr = InvalidDsaPointer;
 			s->trace_ptr = InvalidDsaPointer;
 			s->trace_state = PWET_TRACE_FREE;
 			s->trace_owner_pid = 0;
@@ -1116,6 +1204,322 @@ pwet_release_payload(void)
 
 	/* only now: a failed release leaves the payload where it is */
 	pwet_my_stats = NULL;
+}
+
+/* ----------------------------------------------------------------------
+ * Lifetime ledgers
+ * ----------------------------------------------------------------------
+ */
+
+static Size
+pwet_ledger_size(void)
+{
+	return add_size(sizeof(PwetLedger),
+					add_size(mul_size(pwet_nflat, sizeof(PwetTotal)),
+							 mul_size(pwet_ledger_hash_size,
+									  sizeof(PwetLedgerCell))));
+}
+
+static inline PwetTotal *
+pwet_ledger_flat(PwetLedger *l)
+{
+	return (PwetTotal *) ((char *) l + sizeof(PwetLedger));
+}
+
+static inline PwetLedgerCell *
+pwet_ledger_cells(PwetLedger *l)
+{
+	return (PwetLedgerCell *) ((char *) l + sizeof(PwetLedger) +
+							   (Size) pwet_nflat * sizeof(PwetTotal));
+}
+
+/*
+ * Write bracket, single writer: changecount is odd while the ledger changes.
+ * Only plain stores may sit inside: nothing that can throw, and no nested
+ * bracket.
+ */
+static pg_always_inline void
+pwet_ledger_begin(PwetLedger *l)
+{
+	uint32		cc = pg_atomic_read_u32(&l->changecount);
+
+	Assert((cc & 1) == 0);
+	pg_atomic_write_u32(&l->changecount, cc + 1);
+	pg_write_barrier();
+}
+
+static pg_always_inline void
+pwet_ledger_end(PwetLedger *l)
+{
+	uint32		cc = pg_atomic_read_u32(&l->changecount);
+
+	Assert((cc & 1) == 1);
+	pg_write_barrier();
+	pg_atomic_write_u32(&l->changecount, cc + 1);
+}
+
+/*
+ * The dictionary cell of tranche_id.  The probe runs until a hit, an empty
+ * cell or a full cycle, so an admitted tranche is found however far from its
+ * home cell it sits (cells never move and are never given up).  A hit returns
+ * its cell with *insert = false; an empty cell is returned with *insert =
+ * true while fewer than max_tranches are admitted, otherwise NULL.
+ */
+static inline PwetLedgerCell *
+pwet_ledger_find_cell(PwetLedger *l, uint16 tranche_id, bool *insert)
+{
+	PwetLedgerCell *cells = pwet_ledger_cells(l);
+	int			hash_size = pwet_ledger_hash_size;
+	int			slot = ((uint32) tranche_id * 2654435761U) & (hash_size - 1);
+	int			i;
+
+	*insert = false;
+	for (i = 0; i < hash_size; i++)
+	{
+		PwetLedgerCell *cell = &cells[slot];
+
+		if (cell->tranche_plus1 == (uint32) tranche_id + 1)
+			return cell;
+		if (cell->tranche_plus1 == 0)
+		{
+			if (l->num_used >= (uint32) pwet_max_tranches)
+				return NULL;
+			*insert = true;
+			return cell;
+		}
+		slot = (slot + 1) & (hash_size - 1);
+	}
+	return NULL;
+}
+
+/*
+ * The pair of a LWLock tranche, admitting the tranche if there is room, or
+ * the overflow pair.  Inside a bracket.
+ */
+static pg_always_inline PwetTotal *
+pwet_ledger_lwlock(PwetLedger *l, uint16 tranche_id)
+{
+	bool		insert;
+	PwetLedgerCell *cell = pwet_ledger_find_cell(l, tranche_id, &insert);
+
+	if (cell == NULL)
+		return &l->lwlock_overflow;
+	if (insert)
+	{
+		cell->tranche_plus1 = (uint32) tranche_id + 1;
+		l->num_used++;
+	}
+	return &cell->total;
+}
+
+#ifdef USE_ASSERT_CHECKING
+/*
+ * The pair of any wait event (see pwet_event_index()).  Inside a bracket.
+ * The drain callback finds its pairs inline; this is for the test entry
+ * points.
+ */
+static PwetTotal *
+pwet_ledger_target(PwetLedger *l, uint32 wait_event_info)
+{
+	int			idx = pwet_event_index(wait_event_info);
+
+	if (idx >= 0)
+		return &pwet_ledger_flat(l)[idx];
+	if (idx == PWET_IDX_LWLOCK)
+		return pwet_ledger_lwlock(l, (uint16) wait_event_info);
+	return &l->flat_overflow;
+}
+#endif
+
+static pg_noinline void
+pwet_ledger_refuse(PwetLedger *l)
+{
+	l->invalid = 1;
+	if (l->invalid_events < PG_UINT32_MAX)
+		l->invalid_events++;
+}
+
+/*
+ * Add one wait of duration dur (>= 0) to a pair; refuse what a bigint cannot
+ * hold.  Both counters are at most PG_INT64_MAX before, so the sums cannot
+ * wrap a uint64, and one of them exceeds PG_INT64_MAX exactly when its top
+ * bit is set: one test for both.
+ */
+static pg_always_inline void
+pwet_ledger_add1(PwetLedger *l, PwetTotal *t, int64 dur)
+{
+	uint64		calls = t->calls + 1;
+	uint64		total = t->total_ns + (uint64) dur;
+
+	Assert(dur >= 0);
+	if (unlikely((int64) (calls | total) < 0))
+	{
+		pwet_ledger_refuse(l);
+		return;
+	}
+	t->calls = calls;
+	t->total_ns = total;
+}
+
+/* Add n waits of total time ns to a pair (any n, ns); refuse likewise. */
+static void
+pwet_ledger_add(PwetLedger *l, PwetTotal *t, uint64 n, uint64 ns)
+{
+	if (t->calls > (uint64) PG_INT64_MAX - n ||
+		t->total_ns > (uint64) PG_INT64_MAX - ns)
+	{
+		pwet_ledger_refuse(l);
+		return;
+	}
+	t->calls += n;
+	t->total_ns += ns;
+}
+
+/* Add the pending transaction ends.  Inside a bracket. */
+static void
+pwet_ledger_fold_xacts(PwetLedger *l)
+{
+	uint64	   *counters[3] = {&l->xact_commit, &l->xact_abort,
+	&l->xact_prepare};
+
+	for (int i = 0; i < 3; i++)
+	{
+		if (*counters[i] > (uint64) PG_INT64_MAX - pwet_pending_xact[i])
+			pwet_ledger_refuse(l);
+		else
+			*counters[i] += pwet_pending_xact[i];
+		pwet_pending_xact[i] = 0;
+	}
+	pwet_xact_pending = false;
+}
+
+/* Add the pending transaction ends with a bracket of their own. */
+static void
+pwet_ledger_flush_xacts(void)
+{
+	if (pwet_my_ledger == NULL || !pwet_xact_pending)
+		return;
+	pwet_ledger_begin(pwet_my_ledger);
+	pwet_ledger_fold_xacts(pwet_my_ledger);
+	pwet_ledger_end(pwet_my_ledger);
+}
+
+/* Forget the pending transaction ends (the process was forced off). */
+static void
+pwet_ledger_discard_xacts(void)
+{
+	memset(pwet_pending_xact, 0, sizeof(pwet_pending_xact));
+	pwet_xact_pending = false;
+}
+
+/*
+ * Attach the ledger of this ProcNumber, allocating it the first time.  Called
+ * by reconcile only, before the payload is attached.  May throw (DSA attach or
+ * allocation); nothing is published before the allocation has succeeded, and
+ * a ledger once published stays.
+ */
+static void
+pwet_attach_ledger(void)
+{
+	PwetSlot   *slot = &pwet_ctl[MyProcNumber];
+	dsa_pointer ptr;
+
+	Assert(!pwet_ledger_closed);
+
+	if (!pwet_ensure_stats_dsa())
+		ereport(ERROR,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("could not attach to the wait event statistics memory")));
+
+	/* only an owner of this ProcNumber sets it, and none is running but us */
+	ptr = slot->ledger_ptr;
+	if (!DsaPointerIsValid(ptr))
+	{
+		PwetLedger *l;
+
+		ptr = dsa_allocate_extended(pwet_stats_dsa, pwet_ledger_size(),
+									DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
+		if (!DsaPointerIsValid(ptr))
+			ereport(ERROR,
+					(errcode(ERRCODE_OUT_OF_MEMORY),
+					 errmsg("out of shared memory for the wait event totals")));
+		l = dsa_get_address(pwet_stats_dsa, ptr);
+		pg_atomic_init_u32(&l->changecount, 0);
+		l->nflat = pwet_nflat;
+		l->hash_size = pwet_ledger_hash_size;
+
+		LWLockAcquire(pwet_lock, LW_EXCLUSIVE);
+		slot->ledger_ptr = ptr;
+		LWLockRelease(pwet_lock);
+	}
+
+	pwet_my_ledger = dsa_get_address(pwet_stats_dsa, ptr);
+	Assert(pwet_my_ledger->nflat == pwet_nflat &&
+		   pwet_my_ledger->hash_size == pwet_ledger_hash_size);
+}
+
+/*
+ * Stop writing the ledger (the process goes off): add what is pending first.
+ * The ledger itself stays.  Called after the payload has been released.
+ */
+static void
+pwet_detach_ledger(void)
+{
+	Assert(pwet_my_stats == NULL);
+	pwet_ledger_flush_xacts();
+	pwet_my_ledger = NULL;
+}
+
+#ifdef USE_ASSERT_CHECKING
+/* Test-only hooks of the ledger reader; see pwet_ledger_read(). */
+static void (*pwet_test_ledger_copy_hook) (PwetLedger *src);
+static void (*pwet_test_ledger_retry_hook) (PwetLedger *src, int retries);
+static int	pwet_test_ledger_retries;
+#endif
+
+/*
+ * Copy one ledger into dst (pwet_ledger_size() bytes): accept the copy only
+ * if changecount was even before it and unchanged after it.  No lock is held,
+ * and interrupts are checked between retries, so a writer stalled inside its
+ * bracket cannot make the reader uncancellable.
+ *
+ * The reader of the instance totals.  Until the totals views exist only the
+ * assert-build test entry points call it, hence pg_attribute_unused().
+ */
+pg_attribute_unused()
+static void
+pwet_ledger_read(PwetLedger *src, PwetLedger *dst)
+{
+	Size		len = pwet_ledger_size();
+	int			retries = 0;
+
+	for (;;)
+	{
+		uint32		cc = pg_atomic_read_u32(&src->changecount);
+
+		if ((cc & 1) == 0)
+		{
+			pg_read_barrier();
+			memcpy(dst, src, len);
+#ifdef USE_ASSERT_CHECKING
+			if (pwet_test_ledger_copy_hook != NULL)
+				pwet_test_ledger_copy_hook(src);
+#endif
+			pg_read_barrier();
+			if (pg_atomic_read_u32(&src->changecount) == cc)
+				return;
+		}
+
+		retries++;
+#ifdef USE_ASSERT_CHECKING
+		pwet_test_ledger_retries++;
+		if (pwet_test_ledger_retry_hook != NULL)
+			pwet_test_ledger_retry_hook(src, retries);
+#endif
+		CHECK_FOR_INTERRUPTS();
+		if (retries > 100)
+			pg_usleep(100);
+	}
 }
 
 /* ----------------------------------------------------------------------
@@ -1639,17 +2043,25 @@ pwet_account_batch(const WaitEventRecord *records, int nrecords,
 {
 	PwetStats  *st = pwet_my_stats;
 	PwetTimingEntry *flat = pwet_flat_events(st);
+	PwetLedger *lg = pwet_my_ledger;
+	PwetTotal  *lflat = pwet_ledger_flat(lg);
 	bool		in_bracket = false;
 	int			counted = 0;
 	int			i;
 
 	pwet_apply_pending_reset();
 
+	/* one ledger bracket for the whole batch */
+	pwet_ledger_begin(lg);
+	if (unlikely(pwet_xact_pending))
+		pwet_ledger_fold_xacts(lg);
+
 	for (i = 0; i < nrecords; i++)
 	{
 		const WaitEventRecord *rec = &records[i];
 		uint32		tag = rec->context;
 		PwetTimingEntry *e;
+		PwetTotal  *lt;
 		int64		dur;
 		int			idx;
 
@@ -1659,26 +2071,33 @@ pwet_account_batch(const WaitEventRecord *records, int nrecords,
 			PWET_LEVEL_OFF)
 			continue;
 
+		dur = rec->duration_ns;
 		idx = pwet_event_index(rec->wait_event_info);
 		if (idx >= 0)
+		{
 			e = &flat[idx];
+			lt = &lflat[idx];
+		}
 		else if (idx == PWET_IDX_LWLOCK)
 		{
+			lt = pwet_ledger_lwlock(lg, (uint16) rec->wait_event_info);
 			e = pwet_lwlock_lookup(st, (uint16) rec->wait_event_info,
 								   &in_bracket);
 			if (e == NULL)
 			{
 				st->lwlock_overflow_count++;
+				pwet_ledger_add1(lg, lt, dur);
 				continue;
 			}
 		}
 		else
 		{
 			st->flat_overflow_count++;
+			pwet_ledger_add1(lg, &lg->flat_overflow, dur);
 			continue;
 		}
 
-		dur = rec->duration_ns;
+		pwet_ledger_add1(lg, lt, dur);
 		e->count++;
 		e->total_ns += dur;
 		if (dur > e->max_ns)
@@ -1696,7 +2115,9 @@ pwet_account_batch(const WaitEventRecord *records, int nrecords,
 		st->dropped_ns += (int64) dropped_ns;
 		pwet_n_dropped_waits += dropped_count;
 		pwet_n_dropped_ns += dropped_ns;
+		pwet_ledger_add(lg, &lg->dropped, dropped_count, dropped_ns);
 	}
+	pwet_ledger_end(lg);
 
 	if (unlikely(pwet_my_ring != NULL))
 		pwet_trace_batch(records, nrecords, dropped_count, dropped_ns);
@@ -1723,7 +2144,8 @@ pwet_drain_cb(const WaitEventRecord *records, int nrecords,
 	INJECTION_POINT_CACHED("pg-wait-event-tracing-drain-error", NULL);
 #endif
 
-	if (unlikely(pwet_my_stats == NULL))
+	/* reconcile attaches the ledger before the payload: both or neither */
+	if (unlikely(pwet_my_stats == NULL || pwet_my_ledger == NULL))
 		return;
 
 	pwet_in_callback = true;
@@ -2441,9 +2863,12 @@ pwet_reconcile_steps(void)
 		}
 
 		/*
-		 * The payload: allocation and locks, may throw; an error takes the
-		 * process to off through the caller's handler.
+		 * The ledger, then the payload: allocation and locks, may throw; an
+		 * error takes the process to off through the caller's handler.  The
+		 * ledger comes first, so that a payload never exists without it.
 		 */
+		if (pwet_my_ledger == NULL)
+			pwet_attach_ledger();
 		if (pwet_my_stats == NULL)
 			pwet_attach_payload();
 
@@ -2546,6 +2971,9 @@ pwet_reconcile_steps(void)
 		}
 		if (pwet_my_stats != NULL)
 			pwet_release_payload();
+		/* the transaction ends still pending go in; the ledger stays */
+		if (pwet_my_ledger != NULL && pwet_my_stats == NULL)
+			pwet_detach_ledger();
 		pwet_level = PWET_CAPTURE_OFF;
 	}
 }
@@ -2633,6 +3061,13 @@ pwet_reconcile(void)
 						edata->message)));
 		FreeErrorData(edata);
 		pwet_reconcile_failed = true;
+
+		/*
+		 * Transaction ends counted since the last batch are dropped, not
+		 * added by the off below: a process that failed to attach must not
+		 * count transactions whose waits it may not have accounted.
+		 */
+		pwet_ledger_discard_xacts();
 		pwet_reconcile_force_off();
 	}
 	PG_END_TRY();
@@ -2798,9 +3233,10 @@ pwet_assign_capture(int newval, void *extra)
  */
 
 /*
- * Transaction callback, registered while capture is on.  It completes a
- * pending reconcile at the last point before commit where interrupts are not
- * yet held, and, with drain_at_idle, asks for an early drain through the
+ * Transaction callback, registered while capture is on.  It counts the
+ * transaction ends for the ledger, completes a pending reconcile at the last
+ * point before commit where interrupts are not yet held, and, with
+ * drain_at_idle, asks for an early drain through the
  * public drain interval: at PRE_COMMIT the interval is set to zero, so the
  * commit's own WAL flush wait raises core's time trigger when it ends, and
  * the commit/abort callback puts the default back.  The interval is armed
@@ -2826,6 +3262,23 @@ pwet_xact_callback(XactEvent event, void *arg)
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_PREPARE:
 		case XACT_EVENT_ABORT:
+
+			/*
+			 * Count the transaction end while this process captures: its
+			 * ledger is attached (so its waits are accounted) and capture is
+			 * still wanted (a SET LOCAL value counts: the GUC is restored
+			 * after the callbacks).  Not in parallel workers, whose leader
+			 * counts the transaction.  Added to the ledger in the bracket of
+			 * the next batch.
+			 */
+			if (pwet_my_ledger != NULL && pwet_wanted != PWET_CAPTURE_OFF &&
+				!IsParallelWorker())
+			{
+				pwet_pending_xact[event == XACT_EVENT_COMMIT ? PWET_XACT_COMMIT :
+								  event == XACT_EVENT_ABORT ? PWET_XACT_ABORT :
+								  PWET_XACT_PREPARE]++;
+				pwet_xact_pending = true;
+			}
 			if (pwet_drain_interval_armed)
 			{
 				pgstat_set_wait_event_drain_interval(WAIT_EVENT_DRAIN_INTERVAL_NS);
@@ -2948,6 +3401,17 @@ pwet_exit(int code, Datum arg)
 			pwet_flush_markers();
 		pwet_publish_counters();
 	}
+
+	/*
+	 * The ledger: the transaction ends still pending go in (those of an
+	 * exit-time abort that ran before this callback included), then it is
+	 * closed for good.  Nothing writes it between here and ProcKill(), which
+	 * releases the ProcNumber to a successor that continues it.
+	 */
+	pwet_ledger_flush_xacts();
+	pwet_my_ledger = NULL;
+	pwet_ledger_closed = true;
+
 	if (pwet_my_ring != NULL)
 		pwet_orphan_ring();
 
@@ -2970,6 +3434,10 @@ pwet_exit(int code, Datum arg)
 			LWLockRelease(pwet_lock);
 		}
 	}
+
+	/* what is left of the capture state of this process */
+	pwet_level = PWET_CAPTURE_OFF;
+	pwet_ledger_discard_xacts();
 }
 
 /*
@@ -3985,7 +4453,8 @@ pg_wait_event_tracing_get_processes(PG_FUNCTION_ARGS)
  * Microbenchmark of the stats drain callback, for superusers.  The callback
  * is fed batches of n records (three quarters flat events of several
  * classes, one quarter LWLock tranches, all with a valid stats tag) k times
- * on a private payload, and the time per record is returned twice:
+ * on a private payload and a private ledger, and the time per record is
+ * returned twice:
  *
  *   fixed_ns_per_record   one batch with a repeating pattern, fed k times;
  *                         the branch predictor learns it, so this is a lower
@@ -4082,7 +4551,10 @@ pwet_bench_common(PG_FUNCTION_ARGS, bool trace)
 	WaitEventRecord *fixed;
 	WaitEventRecord *random_recs;
 	PwetStats  *priv;
+	PwetLedger *priv_ledger;
 	PwetStats  *saved_stats = pwet_my_stats;
+	PwetLedger *saved_ledger = pwet_my_ledger;
+	bool		saved_xact_pending = pwet_xact_pending;
 	PwetTraceState *saved_ring = pwet_my_ring;
 	PwetQueuedMarker *saved_queue = pwet_queue;
 	int			saved_qhead = pwet_queue_head;
@@ -4135,6 +4607,12 @@ pwet_bench_common(PG_FUNCTION_ARGS, bool trace)
 	pg_atomic_init_u32(&priv->struct_seq, 0);
 	pwet_stats_reinit(priv, pwet_max_tranches);
 
+	/* a private ledger: the drain callback accounts into both */
+	priv_ledger = palloc0(pwet_ledger_size());
+	pg_atomic_init_u32(&priv_ledger->changecount, 0);
+	priv_ledger->nflat = pwet_nflat;
+	priv_ledger->hash_size = pwet_ledger_hash_size;
+
 	if (trace)
 	{
 		/* a private ring (wrapping, as a busy one does) and an empty queue */
@@ -4148,6 +4626,8 @@ pwet_bench_common(PG_FUNCTION_ARGS, bool trace)
 	PG_TRY();
 	{
 		pwet_my_stats = priv;
+		pwet_my_ledger = priv_ledger;
+		pwet_xact_pending = false;
 		pwet_my_ring = priv_ring;
 		pwet_queue_count = 0;
 		/* do not publish the benchmark's counters */
@@ -4163,6 +4643,8 @@ pwet_bench_common(PG_FUNCTION_ARGS, bool trace)
 	PG_FINALLY();
 	{
 		pwet_my_stats = saved_stats;
+		pwet_my_ledger = saved_ledger;
+		pwet_xact_pending = saved_xact_pending;
 		pwet_my_ring = saved_ring;
 		pwet_queue = saved_queue;
 		pwet_queue_head = saved_qhead;
@@ -4179,6 +4661,7 @@ pwet_bench_common(PG_FUNCTION_ARGS, bool trace)
 	PG_END_TRY();
 
 	pfree(priv);
+	pfree(priv_ledger);
 	if (priv_ring != NULL)
 		pfree(priv_ring);
 	pfree(fixed);
@@ -4287,6 +4770,9 @@ _PG_init(void)
 							 NULL,
 							 NULL);
 	MarkGUCPrefixReserved("pg_wait_event_tracing");
+
+	/* max_tranches is PGC_POSTMASTER: every process sizes ledgers alike */
+	pwet_ledger_hash_size = pwet_hash_size_for(pwet_max_tranches);
 
 	/*
 	 * Only a server that starts with capture on has a per-process start hook
@@ -4644,6 +5130,378 @@ pwet_test_load_drain_error(PG_FUNCTION_ARGS)
 {
 	INJECTION_POINT_LOAD("pg-wait-event-tracing-drain-error");
 	PG_RETURN_VOID();
+}
+
+/*
+ * Lifetime ledgers: test entry points.
+ *
+ * Event keys: a wait_event_info, or -1 for the LWLock overflow pair, -2 for
+ * the flat overflow pair, -3 for the dropped pair.
+ */
+PG_FUNCTION_INFO_V1(pwet_test_ledger_dictionary);
+PG_FUNCTION_INFO_V1(pwet_test_ledger_set);
+PG_FUNCTION_INFO_V1(pwet_test_ledger_changecount);
+PG_FUNCTION_INFO_V1(pwet_test_ledger_torn_read);
+PG_FUNCTION_INFO_V1(pwet_test_ledger_odd_read);
+PG_FUNCTION_INFO_V1(pwet_test_ledger_read);
+
+#define PWET_TEST_KEY_LWLOCK_OVERFLOW (-1)
+#define PWET_TEST_KEY_FLAT_OVERFLOW (-2)
+#define PWET_TEST_KEY_DROPPED (-3)
+
+/* The pair of key in a ledger, admitting a tranche if needed (in a bracket) */
+static PwetTotal *
+pwet_test_ledger_pair(PwetLedger *l, int64 key)
+{
+	if (key == PWET_TEST_KEY_LWLOCK_OVERFLOW)
+		return &l->lwlock_overflow;
+	if (key == PWET_TEST_KEY_FLAT_OVERFLOW)
+		return &l->flat_overflow;
+	if (key == PWET_TEST_KEY_DROPPED)
+		return &l->dropped;
+	return pwet_ledger_target(l, (uint32) key);
+}
+
+/* The pair of key in a copy, without admitting anything: zero if absent */
+static PwetTotal
+pwet_test_ledger_get(PwetLedger *copy, int64 key)
+{
+	PwetTotal	zero = {0, 0};
+
+	if (key >= 0 && pwet_event_index((uint32) key) == PWET_IDX_LWLOCK)
+	{
+		bool		insert;
+		PwetLedgerCell *cell = pwet_ledger_find_cell(copy, (uint16) key,
+													 &insert);
+
+		return (cell != NULL && !insert) ? cell->total : zero;
+	}
+	return *pwet_test_ledger_pair(copy, key);
+}
+
+/* A full writer bracket around one completed wait (or n of them) */
+static void
+pwet_test_ledger_add(PwetLedger *l, int64 key, uint64 n, uint64 ns)
+{
+	pwet_ledger_begin(l);
+	pwet_ledger_add(l, pwet_test_ledger_pair(l, key), n, ns);
+	pwet_ledger_end(l);
+}
+
+/* The ledger of a ProcNumber, or NULL if that ProcNumber never captured */
+static PwetLedger *
+pwet_test_ledger_at(int procnumber)
+{
+	dsa_pointer ptr;
+
+	PWET_TEST_CHECK(procnumber >= 0 && procnumber < PWET_NUM_SLOTS);
+	LWLockAcquire(pwet_lock, LW_SHARED);
+	ptr = pwet_ctl[procnumber].ledger_ptr;
+	LWLockRelease(pwet_lock);
+	if (!DsaPointerIsValid(ptr) || !pwet_ensure_stats_dsa())
+		return NULL;
+	return dsa_get_address(pwet_stats_dsa, ptr);
+}
+
+/* This process's own ledger, with everything buffered accounted */
+static PwetLedger *
+pwet_test_my_ledger(void)
+{
+	pwet_sync_self();
+	pwet_ledger_flush_xacts();
+	PWET_TEST_CHECK(pwet_my_ledger != NULL);
+	return pwet_my_ledger;
+}
+
+/*
+ * pwet_test_ledger_dictionary() returns void
+ *
+ * The dictionary on a private ledger (needs max_tranches = 16, so 32 cells):
+ * keys 1 + 32 * k share one home cell, so the 16 admitted keys form a cluster
+ * that wraps around the end of the cell array.  With the table full every
+ * admitted key is still found with its count, a further key goes to the
+ * overflow pair with count and time and gets no cell, and admitted keys do
+ * not move.
+ */
+Datum
+pwet_test_ledger_dictionary(PG_FUNCTION_ARGS)
+{
+	PwetLedger *l = palloc0(pwet_ledger_size());
+	PwetLedgerCell *cells = pwet_ledger_cells(l);
+	int			home = ((uint32) 1 * 2654435761U) & 31;
+	int			wrapped = 0;
+	int			pos[16];
+	int			k;
+	bool		insert;
+
+	PWET_TEST_CHECK(pwet_max_tranches == 16 && pwet_ledger_hash_size == 32);
+	pg_atomic_init_u32(&l->changecount, 0);
+
+	for (k = 0; k < 16; k++)
+		pwet_test_ledger_add(l, PG_WAIT_LWLOCK | (1 + 32 * k), 1, 10 + k);
+	PWET_TEST_CHECK(l->num_used == 16);
+
+	for (k = 0; k < 16; k++)
+	{
+		PwetLedgerCell *cell = pwet_ledger_find_cell(l, 1 + 32 * k, &insert);
+
+		PWET_TEST_CHECK(cell != NULL && !insert);
+		PWET_TEST_CHECK(cell->total.calls == 1 &&
+						cell->total.total_ns == (uint64) (10 + k));
+		pos[k] = cell - cells;
+		if (pos[k] < home)
+			wrapped++;
+	}
+	PWET_TEST_CHECK(wrapped > 0);
+
+	/* full: one more tranche overflows, with count and time */
+	for (k = 0; k < 3; k++)
+		pwet_test_ledger_add(l, PG_WAIT_LWLOCK | (1 + 32 * 16), 1, 100);
+	PWET_TEST_CHECK(l->num_used == 16);
+	PWET_TEST_CHECK(l->lwlock_overflow.calls == 3 &&
+					l->lwlock_overflow.total_ns == 300);
+	PWET_TEST_CHECK(pwet_ledger_find_cell(l, 1 + 32 * 16, &insert) == NULL);
+
+	/* admitted keys are still found, did not move, and keep counting */
+	for (k = 0; k < 16; k++)
+	{
+		PwetLedgerCell *cell;
+
+		pwet_test_ledger_add(l, PG_WAIT_LWLOCK | (1 + 32 * k), 1, 1);
+		cell = pwet_ledger_find_cell(l, 1 + 32 * k, &insert);
+		PWET_TEST_CHECK(cell != NULL && !insert && cell - cells == pos[k]);
+		PWET_TEST_CHECK(cell->total.calls == 2 &&
+						cell->total.total_ns == (uint64) (11 + k));
+	}
+	PWET_TEST_CHECK(l->lwlock_overflow.calls == 3);
+	PWET_TEST_CHECK(l->invalid == 0);
+	PWET_TEST_CHECK((pg_atomic_read_u32(&l->changecount) & 1) == 0);
+
+	pfree(l);
+	PG_RETURN_VOID();
+}
+
+/*
+ * pwet_test_ledger_set(key bigint, calls bigint, total_ns bigint)
+ *
+ * Set a pair of this process's own ledger, inside the write bracket, to
+ * reach counter ranges no test could reach by emitting.
+ */
+Datum
+pwet_test_ledger_set(PG_FUNCTION_ARGS)
+{
+	int64		key = PG_GETARG_INT64(0);
+	PwetLedger *l = pwet_test_my_ledger();
+	PwetTotal  *pair;
+
+	pwet_ledger_begin(l);
+	pair = pwet_test_ledger_pair(l, key);
+	pair->calls = (uint64) PG_GETARG_INT64(1);
+	pair->total_ns = (uint64) PG_GETARG_INT64(2);
+	pwet_ledger_end(l);
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * pwet_test_ledger_changecount(procnumber int, value bigint) returns bigint
+ *
+ * The changecount of a ProcNumber's ledger; if value >= 0, also store it (a
+ * stand-in for a writer stalled inside its bracket when odd, or for a count
+ * close to wraparound when set on one's own ledger).
+ */
+Datum
+pwet_test_ledger_changecount(PG_FUNCTION_ARGS)
+{
+	int			procnumber = PG_GETARG_INT32(0);
+	int64		value = PG_GETARG_INT64(1);
+	PwetLedger *l;
+	uint32		old;
+
+	if (procnumber == MyProcNumber)
+		l = pwet_test_my_ledger();
+	else
+		l = pwet_test_ledger_at(procnumber);
+	PWET_TEST_CHECK(l != NULL);
+	old = pg_atomic_read_u32(&l->changecount);
+	if (value >= 0)
+		pg_atomic_write_u32(&l->changecount, (uint32) value);
+
+	PG_RETURN_INT64((int64) old);
+}
+
+static int64 pwet_test_hook_key;
+static int	pwet_test_hook_release_at;
+static uint32 pwet_test_hook_release_value;
+
+/* Copy hook: one complete writer bracket lands inside the reader's copy */
+static void
+pwet_test_hook_torn(PwetLedger *src)
+{
+	pwet_test_ledger_copy_hook = NULL;
+	pwet_test_ledger_add(src, pwet_test_hook_key, 1, 1000);
+}
+
+/* Retry hook: the stalled writer finishes at retry number release_at */
+static void
+pwet_test_hook_release(PwetLedger *src, int retries)
+{
+	if (retries == pwet_test_hook_release_at)
+		pg_atomic_write_u32(&src->changecount, pwet_test_hook_release_value);
+}
+
+static Datum
+pwet_test_read_result(FunctionCallInfo fcinfo, PwetLedger *copy, int64 key,
+					  int retries)
+{
+	TupleDesc	tupdesc;
+	Datum		values[2];
+	bool		nulls[2] = {0};
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	values[0] = Int32GetDatum(retries);
+	values[1] = Int64GetDatum((int64) pwet_test_ledger_get(copy, key).calls);
+	return HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls));
+}
+
+/*
+ * pwet_test_ledger_torn_read(key bigint, OUT retries int, OUT calls bigint)
+ *
+ * Read this process's own ledger while a complete writer bracket lands
+ * between the copy and its closing changecount check: the copy is rejected
+ * and retried exactly once, and the accepted one shows the extra call.
+ */
+Datum
+pwet_test_ledger_torn_read(PG_FUNCTION_ARGS)
+{
+	int64		key = PG_GETARG_INT64(0);
+	PwetLedger *l = pwet_test_my_ledger();
+	PwetLedger *copy = palloc(pwet_ledger_size());
+	int			before;
+
+	pwet_test_hook_key = key;
+	pwet_test_ledger_copy_hook = pwet_test_hook_torn;
+	before = pwet_test_ledger_retries;
+	pwet_ledger_read(l, copy);
+	pwet_test_ledger_copy_hook = NULL;
+
+	return pwet_test_read_result(fcinfo, copy, key,
+								 pwet_test_ledger_retries - before);
+}
+
+/*
+ * pwet_test_ledger_odd_read(key bigint, release_at int,
+ *							 OUT retries int, OUT calls bigint)
+ *
+ * Make this process's own changecount odd, as if its writer were stalled
+ * inside the bracket, and read the ledger: the reader retries until the
+ * writer finishes, which the retry hook does at retry number release_at.
+ */
+Datum
+pwet_test_ledger_odd_read(PG_FUNCTION_ARGS)
+{
+	int64		key = PG_GETARG_INT64(0);
+	PwetLedger *l = pwet_test_my_ledger();
+	PwetLedger *copy = palloc(pwet_ledger_size());
+	uint32		cc = pg_atomic_read_u32(&l->changecount);
+	int			before;
+
+	PWET_TEST_CHECK((cc & 1) == 0);
+	pg_atomic_write_u32(&l->changecount, cc + 1);
+
+	pwet_test_hook_release_at = PG_GETARG_INT32(1);
+	pwet_test_hook_release_value = cc + 2;
+	pwet_test_ledger_retry_hook = pwet_test_hook_release;
+	before = pwet_test_ledger_retries;
+	pwet_ledger_read(l, copy);
+	pwet_test_ledger_retry_hook = NULL;
+
+	PWET_TEST_CHECK((pg_atomic_read_u32(&l->changecount) & 1) == 0);
+	return pwet_test_read_result(fcinfo, copy, key,
+								 pwet_test_ledger_retries - before);
+}
+
+/*
+ * pwet_test_ledger_read(procnumber int, key bigint,
+ *		OUT ledgers int, OUT calls numeric, OUT total_ns numeric,
+ *		OUT xact_commit numeric, OUT xact_abort numeric,
+ *		OUT xact_prepare numeric, OUT invalid int)
+ *
+ * The ledger of one ProcNumber, or with procnumber NULL the sum over all of
+ * them (ledgers = how many exist), read through pwet_ledger_read(), the
+ * reader of the instance totals.  The calling process accounts what it has
+ * buffered first.  Sums are numeric, so they cannot overflow here.
+ *
+ * TODO (gate for C5): this wrapper exists only because the totals views are
+ * not there yet.  When C5 adds pg_stat_wait_event_totals and its info view,
+ * the ledger checks of 017, 020 and 022 move onto those SQL views (which also
+ * run without assertions) and this wrapper is dropped.
+ */
+Datum
+pwet_test_ledger_read(PG_FUNCTION_ARGS)
+{
+	int64		key = PG_GETARG_INT64(1);
+	PwetLedger *copy = palloc(pwet_ledger_size());
+	TupleDesc	tupdesc;
+	Datum		values[7];
+	bool		nulls[7] = {0};
+	int			start = 0;
+	int			end = PWET_NUM_SLOTS;
+	int			ledgers = 0;
+	int			invalid = 0;
+	Datum		calls = NumericGetDatum(int64_to_numeric(0));
+	Datum		total = NumericGetDatum(int64_to_numeric(0));
+	Datum		xacts[3];
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	for (int i = 0; i < 3; i++)
+		xacts[i] = NumericGetDatum(int64_to_numeric(0));
+	if (!PG_ARGISNULL(0))
+	{
+		start = PG_GETARG_INT32(0);
+		end = start + 1;
+	}
+
+	/* own waits first, and own pending transaction ends */
+	pwet_sync_self();
+	pwet_ledger_flush_xacts();
+
+	for (int pn = start; pn < end; pn++)
+	{
+		PwetLedger *l = pwet_test_ledger_at(pn);
+		PwetTotal	pair;
+		uint64		x[3];
+
+		if (l == NULL)
+			continue;
+		pwet_ledger_read(l, copy);
+		ledgers++;
+		if (copy->invalid)
+			invalid++;
+		pair = pwet_test_ledger_get(copy, key);
+		x[0] = copy->xact_commit;
+		x[1] = copy->xact_abort;
+		x[2] = copy->xact_prepare;
+#define PWET_TEST_NUM_ADD(acc, v) \
+		acc = DirectFunctionCall2(numeric_add, acc, \
+								  NumericGetDatum(int64_to_numeric((int64) (v))))
+		PWET_TEST_NUM_ADD(calls, pair.calls);
+		PWET_TEST_NUM_ADD(total, pair.total_ns);
+		for (int i = 0; i < 3; i++)
+			PWET_TEST_NUM_ADD(xacts[i], x[i]);
+#undef PWET_TEST_NUM_ADD
+	}
+
+	values[0] = Int32GetDatum(ledgers);
+	values[1] = calls;
+	values[2] = total;
+	values[3] = xacts[0];
+	values[4] = xacts[1];
+	values[5] = xacts[2];
+	values[6] = Int32GetDatum(invalid);
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
 
 #endif							/* USE_ASSERT_CHECKING */
