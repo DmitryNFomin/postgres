@@ -1679,6 +1679,13 @@ pwet_cursor_open(PwetRingCursor *c)
 static pg_always_inline void
 pwet_cursor_close(const PwetRingCursor *c)
 {
+	/*
+	 * The last slot's seq (made even by its own barrier and store) must be
+	 * visible before the new position: without this a weakly ordered CPU may
+	 * show a reader the new write_pos first, and the reader then rejects that
+	 * last slot as not yet written.  A compiler barrier only on x86-64.
+	 */
+	pg_write_barrier();
 	pg_atomic_write_u64(&c->ring->write_pos, c->pos);
 }
 
