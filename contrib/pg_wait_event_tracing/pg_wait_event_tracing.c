@@ -121,10 +121,24 @@
  * the server runs, so its successors keep adding to it and the sum of all
  * ledgers covers processes that have exited.  A server whose processes never
  * capture has none.  The drain callback updates it inside one changecount
- * bracket per batch; transaction ends are counted in a backend-local pending
- * counter that is added in the bracket of the next batch (or at an off or at
- * exit), and dropped, never added later, if the process is forced off after
- * a failed attach.
+ * bracket per batch; transaction ends are counted, only while the payload is
+ * attached, in a backend-local pending counter that is added in the bracket
+ * of the next batch (or at an off or at exit).  They count every top-level
+ * COMMIT, ABORT and PREPARE of a capturing process that is not a parallel
+ * worker: the start-up transaction of a process that captures from its start
+ * (one commit per connection), the transactions of autovacuum and background
+ * workers, and COMMIT PREPARED / ROLLBACK PREPARED as a commit of the
+ * session that runs them.
+ *
+ * Ledger memory is never returned while the server runs.  A ledger takes
+ * 96 + 16 * (number of flat events) + 24 * hash_size bytes, hash_size being
+ * the smallest power of two that is at least 32 and at least
+ * 2 * max_tranches: about 20 KiB at the default max_tranches = 192, about
+ * 3 MiB at the maximum, 65534.  The bound is that times the number of
+ * ProcNumbers that have ever captured (at most MaxBackends +
+ * NUM_AUXILIARY_PROCS, parallel and background workers included).  It is
+ * dynamic shared memory of the stats DSA area, which stays allocated and
+ * competes with other users of dynamic shared memory such as parallel query.
  *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *
@@ -587,7 +601,7 @@ static PwetStats *pwet_my_stats = NULL; /* payload attached */
  * pwet_pending_xact until a bracket adds them.
  */
 static PwetLedger *pwet_my_ledger = NULL;
-static bool pwet_ledger_closed = false;
+static bool pwet_ledger_closed = false; /* read only by an assertion */
 static int	pwet_ledger_hash_size = 0;
 static uint64 pwet_pending_xact[3];
 static bool pwet_xact_pending = false;
@@ -1361,12 +1375,16 @@ pwet_ledger_add1(PwetLedger *l, PwetTotal *t, int64 dur)
 	t->total_ns = total;
 }
 
-/* Add n waits of total time ns to a pair (any n, ns); refuse likewise. */
+/*
+ * Add n waits of total time ns to a pair (any n, ns); refuse likewise.  The
+ * counters are at most PG_INT64_MAX, so the room left cannot wrap, and an n
+ * or ns beyond PG_INT64_MAX is refused too.
+ */
 static void
 pwet_ledger_add(PwetLedger *l, PwetTotal *t, uint64 n, uint64 ns)
 {
-	if (t->calls > (uint64) PG_INT64_MAX - n ||
-		t->total_ns > (uint64) PG_INT64_MAX - ns)
+	if (n > (uint64) PG_INT64_MAX - t->calls ||
+		ns > (uint64) PG_INT64_MAX - t->total_ns)
 	{
 		pwet_ledger_refuse(l);
 		return;
@@ -1404,7 +1422,7 @@ pwet_ledger_flush_xacts(void)
 	pwet_ledger_end(pwet_my_ledger);
 }
 
-/* Forget the pending transaction ends (the process was forced off). */
+/* Forget the pending transaction ends (at exit, once the ledger is closed). */
 static void
 pwet_ledger_discard_xacts(void)
 {
@@ -1481,7 +1499,12 @@ static int	pwet_test_ledger_retries;
  * Copy one ledger into dst (pwet_ledger_size() bytes): accept the copy only
  * if changecount was even before it and unchanged after it.  No lock is held,
  * and interrupts are checked between retries, so a writer stalled inside its
- * bracket cannot make the reader uncancellable.
+ * bracket cannot make the reader uncancellable.  That holds only if the
+ * caller holds no LWLock (CHECK_FOR_INTERRUPTS() does nothing while
+ * interrupts are held), so a caller must not hold one, pwet_lock included,
+ * across this call.  The caller gets src from the slot's ledger_ptr, read
+ * under pwet_lock (as pwet_test_ledger_at() does) or followed by a read
+ * barrier, so that the ledger header the publisher initialized is seen.
  *
  * The reader of the instance totals.  Until the totals views exist only the
  * assert-build test entry points call it, hence pg_attribute_unused().
@@ -1683,7 +1706,10 @@ pwet_cursor_close(const PwetRingCursor *c)
 	 * The last slot's seq (made even by its own barrier and store) must be
 	 * visible before the new position: without this a weakly ordered CPU may
 	 * show a reader the new write_pos first, and the reader then rejects that
-	 * last slot as not yet written.  A compiler barrier only on x86-64.
+	 * last slot as not yet written.  Pairs with the pg_read_barrier() after
+	 * the write_pos load in pwet_emit_ring(), the reader of another process's
+	 * ring; the own-ring reader is this process and needs none.  A compiler
+	 * barrier only on x86-64.
 	 */
 	pg_write_barrier();
 	pg_atomic_write_u64(&c->ring->write_pos, c->pos);
@@ -3071,11 +3097,11 @@ pwet_reconcile(void)
 		pwet_reconcile_failed = true;
 
 		/*
-		 * Transaction ends counted since the last batch are dropped, not
-		 * added by the off below: a process that failed to attach must not
-		 * count transactions whose waits it may not have accounted.
+		 * Transaction ends pending since the last batch are kept: they were
+		 * counted only while the payload was attached, that is while the
+		 * drain callback accounted this process's waits, and the off below
+		 * adds them after its drain.
 		 */
-		pwet_ledger_discard_xacts();
 		pwet_reconcile_force_off();
 	}
 	PG_END_TRY();
@@ -3128,6 +3154,16 @@ pwet_check_trace_ring_size(int *newval, void **extra, GucSource source)
  * where this module drains.  At off and stats, and wherever timing is not
  * ours to resize, the capacity is not used and nothing happens; the next
  * switch to trace reads the setting.
+ *
+ * A backend reaches the next point at the latest at the commit of its next
+ * statement.  An auxiliary process has no statements: it reconciles when a
+ * reload applies pg_wait_event_tracing.capture from the configuration files,
+ * which a reload does whether or not that value changed.  So the change is
+ * applied in the same reload when the effective capture line comes after the
+ * trace_buffer_records line (the files are applied in order,
+ * postgresql.auto.conf last), else at the next reload; and not before a
+ * restart when capture is set on the command line, which no reload applies.
+ * Meanwhile the process view shows the process as pending.
  */
 static void
 pwet_assign_trace_buffer_records(int newval, void *extra)
@@ -3293,13 +3329,16 @@ pwet_xact_callback(XactEvent event, void *arg)
 
 			/*
 			 * Count the transaction end while this process captures: its
-			 * ledger is attached (so its waits are accounted) and capture is
-			 * still wanted (a SET LOCAL value counts: the GUC is restored
-			 * after the callbacks).  Not in parallel workers, whose leader
-			 * counts the transaction.  Added to the ledger in the bracket of
-			 * the next batch.
+			 * payload is attached, which is the drain callback's own
+			 * condition for accounting a batch (the payload implies the
+			 * ledger: reconcile attaches the ledger first and lets it go
+			 * last), and capture is still wanted (a SET LOCAL value counts:
+			 * the GUC is restored after the callbacks).  Not in parallel
+			 * workers, whose leader counts the transaction.  Added to the
+			 * ledger in the bracket of the next batch, so a count pending
+			 * belongs to a transaction whose waits are accounted.
 			 */
-			if (pwet_my_ledger != NULL && pwet_wanted != PWET_CAPTURE_OFF &&
+			if (pwet_my_stats != NULL && pwet_wanted != PWET_CAPTURE_OFF &&
 				!IsParallelWorker())
 			{
 				pwet_pending_xact[event == XACT_EVENT_COMMIT ? PWET_XACT_COMMIT :
@@ -4099,6 +4138,14 @@ pwet_emit_ring(int procnumber, ReturnSetInfo *rsinfo)
 	owner_pid = slot->trace_owner_pid;
 
 	write_pos = pg_atomic_read_u64(&ts->write_pos);
+
+	/*
+	 * Pairs with the pg_write_barrier() in pwet_cursor_close(): the seq of
+	 * every slot below write_pos is read after write_pos itself, so the last
+	 * slot of the run that published write_pos is seen complete.  A compiler
+	 * barrier only on x86-64.
+	 */
+	pg_read_barrier();
 	ring_size = (uint64) ts->ring_mask + 1;
 	read_start = write_pos > ring_size ? write_pos - ring_size : 0;
 
@@ -4749,7 +4796,7 @@ _PG_init(void)
 							 NULL);
 	DefineCustomIntVariable("pg_wait_event_tracing.max_tranches",
 							"Maximum distinct LWLock tranches tracked per backend.",
-							NULL,
+							"Also sizes the lifetime ledger that every ProcNumber gets at its first capture and keeps, never freed, while the server runs: about 20 kB at the default of 192, about 3 MB at the maximum of 65534, per ProcNumber that has ever captured.",
 							&pwet_max_tranches,
 							192,
 							16,
@@ -4765,7 +4812,7 @@ _PG_init(void)
 	 */
 	DefineCustomIntVariable("pg_wait_event_tracing.trace_buffer_records",
 							"Records in the local wait event buffer at the trace level.",
-							NULL,
+							"A process already at trace applies a reloaded value at its next reconcile point: a backend at the latest at the commit of its next statement, an auxiliary process at the next reload that applies pg_wait_event_tracing.capture from the configuration files (the same reload if that line comes later in the files); with capture set on the command line, not before a restart.",
 							&pwet_trace_buffer_records,
 							WAIT_EVENT_BUF_DEFAULT_CAP,
 							WAIT_EVENT_BUF_MIN_CAP,
@@ -5319,9 +5366,12 @@ Datum
 pwet_test_ledger_set(PG_FUNCTION_ARGS)
 {
 	int64		key = PG_GETARG_INT64(0);
-	PwetLedger *l = pwet_test_my_ledger();
+	PwetLedger *l;
 	PwetTotal  *pair;
 
+	/* the counters never exceed a bigint: no negative values */
+	PWET_TEST_CHECK(PG_GETARG_INT64(1) >= 0 && PG_GETARG_INT64(2) >= 0);
+	l = pwet_test_my_ledger();
 	pwet_ledger_begin(l);
 	pair = pwet_test_ledger_pair(l, key);
 	pair->calls = (uint64) PG_GETARG_INT64(1);

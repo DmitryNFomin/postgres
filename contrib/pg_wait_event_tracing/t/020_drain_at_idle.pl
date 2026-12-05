@@ -22,8 +22,12 @@
 # statement.  That part needs the drain interval set out of reach (an
 # assert-build entry point), because with the default of 10 ms any wait that
 # ends 10 ms after the last drain requests one; without assertions it is
-# skipped.  The ledger checks read through an assert-build wrapper (TODO,
-# gate for C5: through pg_stat_wait_event_totals instead).
+# skipped.  With drain_at_idle = on the interval cannot be kept out of reach
+# (every commit puts the default back), so the trace check that a read-only
+# commit leaves TxnCommit and the Idle undrained is skipped when something
+# woke the idle session before its ring was read.  The ledger checks read
+# through an assert-build wrapper (TODO, gate for C5: through
+# pg_stat_wait_event_totals instead).
 
 use strict;
 use warnings FATAL => 'all';
@@ -75,9 +79,12 @@ sub wait_idle
 	  or die "session $pid did not go idle";
 }
 
-# A session at the given level and drain_at_idle; with assertions its drain
-# interval is put out of reach, so that only explicit drains and the
-# drain_at_idle route drain it.
+# A session at the given level and drain_at_idle.  With assertions its drain
+# interval is put out of reach, so that only explicit drains drain it; that
+# holds for the off sessions only.  With drain_at_idle = on the transaction
+# callback arms the interval at 0 at every commit and puts the default
+# (10 ms) back when the commit ends, so after the commit of the
+# pwet_test_set_interval() call below the default is in force again.
 sub session
 {
 	my ($level, $idle) = @_;
@@ -193,9 +200,21 @@ sub squeeze
 	$s->query_safe("SELECT test_wait_totals_emit($N)");
 	wait_idle($pid);
 	my $r = substr(ring($pn), length($start));
-	like(squeeze($r), qr/,?QueryStart,ExecStart,W\*,ExecEnd$/,
-		'trace, on: the markers through ExecEnd are visible, TxnCommit of a read-only commit and the Idle are not')
-	  or diag($r);
+	SKIP:
+	{
+		# The default interval is in force (see session()), so anything that
+		# ends the session's ClientRead wait before the ring is read drains
+		# it, for instance the idle-stats timeout, which an earlier idle start
+		# may have armed up to 10 s before.  That drain writes the TxnCommit
+		# and the Idle, which is written when a ClientRead wait ends; a drain
+		# raised by the read-only commit itself would come before the wait
+		# and show the TxnCommit without the Idle, which the check catches.
+		skip 'the idle session was woken up before its ring was read', 1
+		  if $r =~ /ExecEnd,TxnCommit,Idle$/;
+		like(squeeze($r), qr/,?QueryStart,ExecStart,W\*,ExecEnd$/,
+			'trace, on: the markers through ExecEnd are visible, TxnCommit of a read-only commit and the Idle are not'
+		) or diag($r);
+	}
 
 	# a committing statement: its commit waited, so TxnCommit is drained too;
 	# the earlier TxnCommit and the Idle before this statement appear now

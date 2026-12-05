@@ -16,7 +16,8 @@
 #
 # Bounds with lifetime ledgers (re-derived): a ProcNumber that captures also
 # gets a ledger in the same DSA area, 16 bytes per flat event plus 24 bytes
-# per tranche cell (about 20 KiB at the default max_tranches), allocated at
+# per tranche cell (about 20 KiB at the default max_tranches, about 3 MiB at
+# its maximum; the bound is in the module's header comment), allocated at
 # its first capture and never freed.  A server whose processes never capture
 # has no ledger and no area at all (the first check below, and 018).  So one
 # capturing backend still stays far below the dense design's bound, a second
@@ -86,9 +87,9 @@ cmp_ok($after_s1 - $baseline, '<', 4 * $MiB,
 # on top of the first.
 my $s2 = $node->background_psql('postgres');
 $s2->query_safe("SET pg_wait_event_tracing.capture = stats;");
-# The payload is attached by the drain callback, which runs when the
-# session delivers its buffer; the reader call below does that.  Confirm
-# the session really is collecting before measuring.
+# The payload is attached by reconcile at the SET; the reader call below
+# delivers the session's buffer into it.  Confirm the session really is
+# collecting before measuring.
 $s2->query_safe("SELECT pg_sleep(0.01);");
 $s2->query_safe($SYNC);
 my $s2_pid = $s2->query_safe("SELECT pg_backend_pid();");
@@ -118,9 +119,9 @@ is($s1_rows, '0',
 # than growing the DSA area again.
 my $s3 = $node->background_psql('postgres');
 $s3->query_safe("SET pg_wait_event_tracing.capture = stats;");
-# The payload is attached by the drain callback, which runs when the
-# session delivers its buffer; the reader call below does that.  Confirm
-# the session really is collecting before measuring.
+# The payload is attached by reconcile at the SET; the reader call below
+# delivers the session's buffer into it.  Confirm the session really is
+# collecting before measuring.
 $s3->query_safe("SELECT pg_sleep(0.01);");
 $s3->query_safe($SYNC);
 my $s3_pid = $s3->query_safe("SELECT pg_backend_pid();");

@@ -11,7 +11,11 @@
 # the trace_buffer_records assign hook marks a reconcile pending in a process
 # at trace only, and the next reconcile point (the commit of the next
 # statement) resizes core's buffer, without any change of the capture level.
-# From then on the same burst drops nothing.
+# From then on the same burst drops nothing.  (An auxiliary process at trace
+# has no statements: it resizes when a reload applies the capture setting
+# from the configuration files, in the same reload if that line comes later,
+# and not before a restart if capture is set on the command line; not
+# tested here.)
 
 use strict;
 use warnings FATAL => 'all';
@@ -73,10 +77,10 @@ WHERE wait_event = 'Dropped'));
 is($rule, "$dropped", 'pg_wait_event_trace_by_statement() counts it as that many calls');
 
 # The capacity changes by a reload, the level stays trace.  A backend
-# processes a reload before it reads its next command, so the change reaches
-# the session after the statement that is running (or idle) when it comes;
-# poll until the session shows the new value.  That statement's commit is the
-# reconcile point that resizes the buffer.
+# processes a reload after it has read its next command and before it
+# executes it, so the first statement that shows the new value is one that
+# was read after the reload came; poll until the session shows it.  That
+# statement's commit is the reconcile point that resizes the buffer.
 sub dropped_now
 {
 	return $S->query_safe(q(SELECT dropped_waits FROM

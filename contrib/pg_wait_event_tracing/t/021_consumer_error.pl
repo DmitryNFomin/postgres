@@ -42,10 +42,14 @@
 #    reader (c);
 #  - (d) a failing utility statement at trace with drain_at_idle: the catch
 #    of the ProcessUtility hook must not drain, so the original error
-#    reaches the client.
+#    reaches the client;
+#  - (e) a reconcile that fails after the payload was attached (the drain
+#    that entering trace runs meets the injected error): the transaction
+#    ends counted while the payload was attached are kept, and the forced
+#    off adds them to the ledger.
 #
-# Both need the assert-build test entry points (the drain interval is set
-# from SQL by one of them).
+# These need the assert-build test entry points (the drain interval is set
+# from SQL by one of them, and (e) reads the ledger through one).
 
 use strict;
 use warnings FATAL => 'all';
@@ -320,7 +324,7 @@ $S->quit;
 # ---------------------------------------------------------------------
 SKIP:
 {
-	skip 'test entry points exist only in assert-enabled builds', 22
+	skip 'test entry points exist only in assert-enabled builds', 26
 	  unless check_pg_config('#define USE_ASSERT_CHECKING 1');
 
 	my $dpoint = 'pg-wait-event-tracing-drain-error';
@@ -498,6 +502,51 @@ SKIP:
 		  /TRAP|terminated by signal|all server processes terminated/),
 		'(d) no crash and no restart at the exit of the session');
 	is($node->safe_psql('postgres', 'SELECT 1'), '1', '(d) the server is up');
+
+	# (e) A session at stats commits three transactions with its drain
+	# interval out of reach, so no batch adds their ends to its ledger: they
+	# are pending.  Its switch to trace then fails inside reconcile, but not
+	# in an attach: the drain that entering trace runs first meets the
+	# injected error.  The catch forces the process off, and the off adds the
+	# pending ends, which were counted while the payload was attached: the
+	# ledger of its ProcNumber gains exactly the three commits.  (Before, the
+	# catch dropped them.)  The SET's own transaction ends after the forced
+	# off, without a payload, and is not counted.
+	$node->safe_psql(
+		'postgres', q(
+		CREATE FUNCTION pwet_test_ledger_read(int, bigint, OUT ledgers int,
+		  OUT calls numeric, OUT total_ns numeric, OUT xact_commit numeric,
+		  OUT xact_abort numeric, OUT xact_prepare numeric, OUT invalid int)
+		  AS 'pg_wait_event_tracing', 'pwet_test_ledger_read' LANGUAGE C;
+	));
+	$T = $node->background_psql('postgres', on_error_stop => 0);
+	$T->query_safe('SET pg_wait_event_tracing.drain_at_idle = off');
+	my $tpn = $T->query_safe('SELECT test_wait_totals_procnumber()');
+	my $commits =
+	  "SELECT xact_commit FROM pwet_test_ledger_read($tpn, 0)";
+	my $c0 = $node->safe_psql('postgres', $commits);
+	$T->query_safe('SET pg_wait_event_tracing.capture = stats');
+	$T->query_safe('SELECT pwet_test_set_interval(3600000000000)');
+	$node->safe_psql('postgres',
+		"SELECT injection_points_attach('$dpoint', 'error')");
+	$T->query_safe('SELECT pwet_test_load_drain_error()');
+	my $eoffset = -s $node->logfile;
+	is($T->query_safe(
+			"SET pg_wait_event_tracing.capture = trace \\; $STATE;"),
+		$FAILED,
+		'(e) a reconcile that fails in the drain of entering trace forces the process off'
+	);
+	$node->safe_psql('postgres',
+		"SELECT injection_points_detach('$dpoint')");
+	ok( $node->log_contains(
+			qr/could not change the capture level[^\n]*error triggered for injection point \Q$dpoint\E/,
+			$eoffset),
+		'(e) ...and the failure was the injected drain error, not an attach');
+	is($node->safe_psql('postgres', $commits) - $c0,
+		3,
+		'(e) the transaction ends pending at the failure are added to the ledger, not dropped'
+	);
+	$T->quit;
 }
 
 $node->stop;
