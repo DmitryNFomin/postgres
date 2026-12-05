@@ -49,7 +49,7 @@
 #    off adds them to the ledger.
 #
 # These need the assert-build test entry points (the drain interval is set
-# from SQL by one of them, and (e) reads the ledger through one).
+# from SQL by one of them).
 
 use strict;
 use warnings FATAL => 'all';
@@ -511,19 +511,11 @@ SKIP:
 	# pending ends, which were counted while the payload was attached: the
 	# ledger of its ProcNumber gains exactly the three commits.  (Before, the
 	# catch dropped them.)  The SET's own transaction ends after the forced
-	# off, without a payload, and is not counted.
-	$node->safe_psql(
-		'postgres', q(
-		CREATE FUNCTION pwet_test_ledger_read(int, bigint, OUT ledgers int,
-		  OUT calls numeric, OUT total_ns numeric, OUT xact_commit numeric,
-		  OUT xact_abort numeric, OUT xact_prepare numeric, OUT invalid int)
-		  AS 'pg_wait_event_tracing', 'pwet_test_ledger_read' LANGUAGE C;
-	));
+	# off, without a payload, and is not counted.  The count is read from the
+	# totals, which sum all ledgers: no other session captures here.
 	$T = $node->background_psql('postgres', on_error_stop => 0);
 	$T->query_safe('SET pg_wait_event_tracing.drain_at_idle = off');
-	my $tpn = $T->query_safe('SELECT test_wait_totals_procnumber()');
-	my $commits =
-	  "SELECT xact_commit FROM pwet_test_ledger_read($tpn, 0)";
+	my $commits = 'SELECT xact_commit FROM pg_stat_wait_event_totals_info';
 	my $c0 = $node->safe_psql('postgres', $commits);
 	$T->query_safe('SET pg_wait_event_tracing.capture = stats');
 	$T->query_safe('SELECT pwet_test_set_interval(3600000000000)');

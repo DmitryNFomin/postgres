@@ -26,8 +26,8 @@
 # (every commit puts the default back), so the trace check that a read-only
 # commit leaves TxnCommit and the Idle undrained is skipped when something
 # woke the idle session before its ring was read.  The ledger checks read
-# through an assert-build wrapper (TODO, gate for C5: through
-# pg_stat_wait_event_totals instead).
+# the totals views (pg_stat_wait_event_totals and its info view), which sum
+# all ledgers: only the session under test captures while they are taken.
 
 use strict;
 use warnings FATAL => 'all';
@@ -58,10 +58,6 @@ $node->safe_psql(
 	'postgres', q(
 CREATE FUNCTION pwet_test_set_interval(int8) RETURNS void
   AS 'pg_wait_event_tracing', 'pwet_test_set_interval' LANGUAGE C;
-CREATE FUNCTION pwet_test_ledger_read(int, bigint, OUT ledgers int,
-  OUT calls numeric, OUT total_ns numeric, OUT xact_commit numeric,
-  OUT xact_abort numeric, OUT xact_prepare numeric, OUT invalid int)
-  AS 'pg_wait_event_tracing', 'pwet_test_ledger_read' LANGUAGE C;
 )) if $assert;
 
 my $key = $node->safe_psql('postgres', 'SELECT test_wait_totals_event_key()');
@@ -109,12 +105,16 @@ sub seen
 		 WHERE pid = $pid AND wait_event = '$event'");
 }
 
+# What another session sees in the totals: the calls of the producer's event
+# and the transaction ends that were committed while capturing
 sub ledger
 {
-	my ($pn) = @_;
-	return $node->safe_psql('postgres',
-		"SELECT calls || ' ' || xact_commit FROM pwet_test_ledger_read($pn, $key)"
-	);
+	return $node->safe_psql(
+		'postgres', qq(
+		SELECT (SELECT coalesce(sum(calls), 0) FROM pg_stat_wait_event_totals
+				WHERE event_key = $key)
+			   || ' ' || xact_commit
+		FROM pg_stat_wait_event_totals_info));
 }
 
 # ---------------------------------------------------------------------
@@ -122,7 +122,7 @@ sub ledger
 # ---------------------------------------------------------------------
 {
 	my ($s, $pid, $pn) = session('stats', 'on');
-	my $before = $assert ? ledger($pn) : '0 0';
+	my $before = ledger();
 	my $wal_before = seen($pid, 'WalWrite');
 	$s->query_safe(
 		"BEGIN;\nSELECT test_wait_totals_emit($N);\nINSERT INTO pwet_idle_t VALUES (1);\nCOMMIT;"
@@ -132,15 +132,10 @@ sub ledger
 		'stats, on: another session sees all the waits of the idle session');
 	cmp_ok(seen($pid, 'WalWrite'), '>', $wal_before,
 		'stats, on: and the WAL write of its commit');
-	SKIP:
-	{
-		skip 'ledgers are read through an assert-build entry point', 2
-		  unless $assert;
-		my ($c0, $x0) = split / /, $before;
-		my ($c1, $x1) = split / /, ledger($pn);
-		is($c1 - $c0, $N, 'stats, on: its ledger has the waits');
-		cmp_ok($x1 - $x0, '>=', 1, 'stats, on: and its commit');
-	}
+	my ($c0, $x0) = split / /, $before;
+	my ($c1, $x1) = split / /, ledger();
+	is($c1 - $c0, $N, 'stats, on: the totals have the waits');
+	cmp_ok($x1 - $x0, '>=', 1, 'stats, on: and its commit');
 	$s->quit;
 }
 

@@ -18,9 +18,7 @@
 #    exit callback registered at process start, by the statistics kind) and
 #    switched on by SET (registered at the first capture).
 #
-# The ledgers are read through the assert-build test wrapper (TODO, gate for
-# C5: through pg_stat_wait_event_totals instead); without assertions only the
-# ring and process checks run.
+# The ledgers are read through the totals views, which sum all of them.
 
 use strict;
 use warnings FATAL => 'all';
@@ -29,7 +27,6 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 
-my $assert = check_pg_config('#define USE_ASSERT_CHECKING 1');
 my $N = 300;
 
 sub new_node
@@ -48,13 +45,6 @@ debug_parallel_query = off
 	$node->safe_psql('postgres',
 		'CREATE EXTENSION pg_wait_event_tracing; CREATE EXTENSION test_wait_totals;'
 	);
-	$node->safe_psql(
-		'postgres', q(
-CREATE FUNCTION pwet_test_ledger_read(int, bigint, OUT ledgers int,
-  OUT calls numeric, OUT total_ns numeric, OUT xact_commit numeric,
-  OUT xact_abort numeric, OUT xact_prepare numeric, OUT invalid int)
-  AS 'pg_wait_event_tracing', 'pwet_test_ledger_read' LANGUAGE C;
-)) if $assert;
 	return $node;
 }
 
@@ -62,9 +52,12 @@ CREATE FUNCTION pwet_test_ledger_read(int, bigint, OUT ledgers int,
 sub totals
 {
 	my ($node, $key) = @_;
-	return $node->safe_psql('postgres',
-		"SELECT calls || ' ' || xact_commit FROM pwet_test_ledger_read(NULL, $key)"
-	);
+	return $node->safe_psql(
+		'postgres', qq(
+		SELECT (SELECT coalesce(sum(calls), 0) FROM pg_stat_wait_event_totals
+				WHERE event_key = $key)
+			   || ' ' || xact_commit
+		FROM pg_stat_wait_event_totals_info));
 }
 
 # Wait until no backend with this pid is left.
@@ -97,7 +90,7 @@ foreach my $capture ('trace', 'off')
 
 	# a session that disconnects right after its statement
 	my ($before, $after);
-	$before = totals($node, $key) if $assert;
+	$before = totals($node, $key);
 	my $s = $node->background_psql('postgres');
 	$s->query_safe('SET pg_wait_event_tracing.capture = trace')
 	  if $capture eq 'off';
@@ -107,28 +100,23 @@ foreach my $capture ('trace', 'off')
 	$s->quit;
 	wait_gone($node, $pid);
 
-	SKIP:
-	{
-		skip 'ledgers are read through an assert-build entry point', 2
-		  unless $assert;
-		$after = totals($node, $key);
-		my ($c0, $x0) = split / /, $before;
-		my ($c1, $x1) = split / /, $after;
-		is($c1 - $c0, $N, "$how, disconnect: the ledgers gained exactly $N waits");
+	$after = totals($node, $key);
+	my ($c0, $x0) = split / /, $before;
+	my ($c1, $x1) = split / /, $after;
+	is($c1 - $c0, $N, "$how, disconnect: the ledgers gained exactly $N waits");
 
-		# the session's four statements committed while capturing; with
-		# capture at start the readers of this test capture too (their own
-		# start-up and reading transactions), so only a lower bound there
-		if ($capture eq 'off')
-		{
-			is($x1 - $x0, 4,
-				"$how, disconnect: its transaction ends were counted");
-		}
-		else
-		{
-			cmp_ok($x1 - $x0, '>=', 4,
-				"$how, disconnect: its transaction ends were counted");
-		}
+	# the session's four statements committed while capturing; with
+	# capture at start the readers of this test capture too (their own
+	# start-up and reading transactions), so only a lower bound there
+	if ($capture eq 'off')
+	{
+		is($x1 - $x0, 4,
+			"$how, disconnect: its transaction ends were counted");
+	}
+	else
+	{
+		cmp_ok($x1 - $x0, '>=', 4,
+			"$how, disconnect: its transaction ends were counted");
 	}
 	my $tail = ring_tail($node, $pn);
 	my $nw = () = $tail =~ /\bW\b/g;
@@ -141,7 +129,7 @@ foreach my $capture ('trace', 'off')
 		'0', "$how, disconnect: the process is gone from the process view");
 
 	# a session terminated while idle (FATAL path)
-	$before = totals($node, $key) if $assert;
+	$before = totals($node, $key);
 	$s = $node->background_psql('postgres', on_error_stop => 0);
 	$s->query_safe('SET pg_wait_event_tracing.capture = trace')
 	  if $capture eq 'off';
@@ -152,16 +140,11 @@ foreach my $capture ('trace', 'off')
 	wait_gone($node, $pid);
 	$s->quit;
 
-	SKIP:
-	{
-		skip 'ledgers are read through an assert-build entry point', 1
-		  unless $assert;
-		$after = totals($node, $key);
-		my ($c0) = split / /, $before;
-		my ($c1) = split / /, $after;
-		is($c1 - $c0, $N,
-			"$how, pg_terminate_backend: the ledgers gained exactly $N waits");
-	}
+	$after = totals($node, $key);
+	($c0) = split / /, $before;
+	($c1) = split / /, $after;
+	is($c1 - $c0, $N,
+		"$how, pg_terminate_backend: the ledgers gained exactly $N waits");
 	$tail = ring_tail($node, $pn);
 	$nw = () = $tail =~ /\bW\b/g;
 	is($nw, $N, "$how, pg_terminate_backend: the orphaned ring holds the $N waits");
@@ -173,18 +156,13 @@ foreach my $capture ('trace', 'off')
 	# is configured at server start
 	if ($capture eq 'trace')
 	{
-		$before = totals($node, $key) if $assert;
+		$before = totals($node, $key);
 		$node->safe_psql('postgres', "SELECT test_wait_totals_bgworker($N)");
-		SKIP:
-		{
-			skip 'ledgers are read through an assert-build entry point', 1
-			  unless $assert;
-			$after = totals($node, $key);
-			my ($c0) = split / /, $before;
-			my ($c1) = split / /, $after;
-			is($c1 - $c0, $N,
-				"$how, background worker: the ledgers gained exactly $N waits");
-		}
+		$after = totals($node, $key);
+		($c0) = split / /, $before;
+		($c1) = split / /, $after;
+		is($c1 - $c0, $N,
+			"$how, background worker: the ledgers gained exactly $N waits");
 		my $wpn = $node->safe_psql('postgres',
 			'SELECT test_wait_totals_bgworker_procnumber()');
 		$tail = ring_tail($node, $wpn);
