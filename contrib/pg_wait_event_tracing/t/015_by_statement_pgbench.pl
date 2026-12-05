@@ -40,7 +40,14 @@
 #
 # Nothing here depends on how many waits a statement records or on timing,
 # apart from the wait for the pgbench clients to get going and to block,
-# which is polled.
+# which is polled.  The clients must still be running when the lock is
+# taken, however long it takes them to get going on a slow or loaded
+# machine: pgbench is started with a duration as long as the test's default
+# timeout, and once the lock cycle is over the test ends the run the way -T
+# itself does, with SIGALRM (pgbench lets every client finish its current
+# transaction and exits normally).  Windows has no SIGALRM, so there the
+# run has a short fixed duration instead, and the clients must get going
+# within it.
 
 use strict;
 use warnings FATAL => 'all';
@@ -81,29 +88,35 @@ my $clients = 4;
 # The session that blocks the clients.  Not traced.
 my $locker = $node->background_psql('postgres');
 
+# The pgbench backends: procnumber and pid.
+my $client_backends = q(
+	SELECT id AS pn, pg_stat_get_backend_pid(id) AS pid
+	FROM pg_stat_get_backend_idset() AS id
+	WHERE pg_stat_get_backend_pid(id) IN
+	      (SELECT pid FROM pg_stat_activity
+	       WHERE application_name = 'pwet_pgbench'));
+
 # Procnumbers of the pgbench backends and the pids they belong to.
 sub client_backends
 {
-	my $out = $node->safe_psql(
-		'postgres', q(
-		SELECT id || '|' || pg_stat_get_backend_pid(id)
-		FROM pg_stat_get_backend_idset() AS id
-		WHERE pg_stat_get_backend_pid(id) IN
-		      (SELECT pid FROM pg_stat_activity
-		       WHERE application_name = 'pwet_pgbench')
-		ORDER BY 1;
-	));
+	my $out = $node->safe_psql('postgres',
+		"SELECT pn || '|' || pid FROM ($client_backends) b ORDER BY 1;");
 	return map { [ split /\|/ ] } split /\n/, $out;
 }
+
+# How long pgbench may run: until the test ends it (see the header), or a
+# short fixed time where it cannot.
+my $duration =
+  $windows_os ? 30 : $PostgreSQL::Test::Utils::timeout_default;
 
 foreach my $mode (qw(simple extended prepared))
 {
 	# -R keeps the rate (and with it the ring fill) low and predictable.
-	# -T is only an upper bound for how long the clients run; the lock
-	# cycle below normally takes a fraction of it.
+	# -T is only an upper bound; the run normally ends right after the
+	# lock cycle.
 	my @cmd = (
 		'pgbench', '-n', '-M', $mode, '-c', $clients, '-j', 1,
-		'-R', 200, '-T', 6, '-f', $script, '-d', 'postgres',
+		'-R', 200, '-T', $duration, '-f', $script, '-d', 'postgres',
 		'-h', $node->host, '-p', $node->port);
 	my ($pgb_out, $pgb_err) = ('', '');
 	my $pgb;
@@ -112,28 +125,22 @@ foreach my $mode (qw(simple extended prepared))
 		# how the clients are told apart from the test's own sessions
 		local $ENV{PGAPPNAME} = 'pwet_pgbench';
 		$pgb = IPC::Run::start(\@cmd, '>' => \$pgb_out, '2>' => \$pgb_err,
-			IPC::Run::timeout($PostgreSQL::Test::Utils::timeout_default));
+			IPC::Run::timeout(
+				$duration + $PostgreSQL::Test::Utils::timeout_default));
 	}
 
 	# All clients connected, and each has completed a few statements
-	# (ExecEnd markers in its own ring).
-	my @be;
-	my $ready = 0;
-	for (1 .. $PostgreSQL::Test::Utils::timeout_default * 10)
-	{
-		@be = client_backends();
-		if (@be == $clients)
-		{
-			my $n = scalar grep {
-				$node->safe_psql('postgres',
-					"SELECT count(*) >= 20 FROM pg_get_wait_event_trace($_->[0]) "
-					  . "WHERE wait_event = 'ExecEnd';") eq 't'
-			} @be;
-			if ($n == $clients) { $ready = 1; last; }
-		}
-		usleep(100_000);
-	}
+	# (ExecEnd markers in its own ring): one query per poll.
+	my $ready = $node->poll_query_until(
+		'postgres', qq(
+		SELECT count(*) = $clients
+		       AND bool_and((SELECT count(*) >= 20
+		                     FROM pg_get_wait_event_trace(b.pn)
+		                     WHERE wait_event = 'ExecEnd'))
+		FROM ($client_backends) b;
+	));
 	ok($ready, "$mode: $clients pgbench clients connected and running");
+	my @be = client_backends();
 
 	my $pid_list = join(',', map { $_->[1] } @be);
 
@@ -152,6 +159,9 @@ foreach my $mode (qw(simple extended prepared))
 	usleep(200_000);
 	$locker->query_safe('COMMIT;');
 
+	# End the run: what -T does when it expires (not on Windows, where
+	# the fixed duration ends it).
+	$pgb->signal('ALRM') unless $windows_os;
 	$pgb->finish;
 	is($pgb->result(0), 0, "$mode: pgbench finished successfully")
 	  or diag($pgb_err);
