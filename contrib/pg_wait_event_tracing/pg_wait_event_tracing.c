@@ -209,8 +209,6 @@ PG_FUNCTION_INFO_V1(pg_wait_event_tracing_bench_trace);
 PG_FUNCTION_INFO_V1(pg_get_backend_wait_event_trace);
 PG_FUNCTION_INFO_V1(pg_get_wait_event_trace);
 PG_FUNCTION_INFO_V1(pg_stat_clear_orphaned_wait_event_rings);
-PG_FUNCTION_INFO_V1(pg_stat_get_wait_event_totals);
-PG_FUNCTION_INFO_V1(pg_stat_get_wait_event_totals_info);
 
 PGDLLEXPORT void _PG_init(void);
 
@@ -358,8 +356,8 @@ typedef struct PwetStats
  * Single writer: the process that owns the ProcNumber, and only between the
  * attach in reconcile and its exit callback, which runs before ProcKill()
  * releases the ProcNumber.  A writer brackets its updates with changecount
- * (odd while it writes), once per batch.  A reader copies the whole ledger
- * without a lock and accepts the copy only if changecount was even and
+ * (odd while it writes), once per batch.  A reader reads a ledger in parts
+ * without a lock and keeps a part only if changecount was even and
  * unchanged around it (pwet_ledger_read()), which also protects the 64-bit
  * fields on 32-bit platforms; it assumes it is not descheduled across 2^31
  * brackets of one ledger.  A counter that would exceed what a bigint holds
@@ -1493,59 +1491,11 @@ pwet_detach_ledger(void)
 }
 
 #ifdef USE_ASSERT_CHECKING
-/* Test-only hooks of the ledger reader; see pwet_ledger_read(). */
+/* Test-only hooks of the ledger reader; see "Reading a ledger". */
 static void (*pwet_test_ledger_copy_hook) (PwetLedger *src);
 static void (*pwet_test_ledger_retry_hook) (PwetLedger *src, int retries);
 static int	pwet_test_ledger_retries;
 #endif
-
-/*
- * Copy one ledger into dst (pwet_ledger_size() bytes): accept the copy only
- * if changecount was even before it and unchanged after it.  No lock is held,
- * and interrupts are checked between retries, so a writer stalled inside its
- * bracket cannot make the reader uncancellable.  That holds only if the
- * caller holds no LWLock (CHECK_FOR_INTERRUPTS() does nothing while
- * interrupts are held), so a caller must not hold one, pwet_lock included,
- * across this call.  The caller gets src from the slot's ledger_ptr, read
- * under pwet_lock (as pwet_totals_scan() does) or followed by a read
- * barrier, so that the ledger header the publisher initialized is seen.
- *
- * The reader of the instance totals (pwet_totals_scan()).
- */
-static pg_always_inline void
-pwet_ledger_read(PwetLedger *src, PwetLedger *dst)
-{
-	Size		len = pwet_ledger_size();
-	int			retries = 0;
-
-	for (;;)
-	{
-		uint32		cc = pg_atomic_read_u32(&src->changecount);
-
-		if ((cc & 1) == 0)
-		{
-			pg_read_barrier();
-			memcpy(dst, src, len);
-#ifdef USE_ASSERT_CHECKING
-			if (pwet_test_ledger_copy_hook != NULL)
-				pwet_test_ledger_copy_hook(src);
-#endif
-			pg_read_barrier();
-			if (pg_atomic_read_u32(&src->changecount) == cc)
-				return;
-		}
-
-		retries++;
-#ifdef USE_ASSERT_CHECKING
-		pwet_test_ledger_retries++;
-		if (pwet_test_ledger_retry_hook != NULL)
-			pwet_test_ledger_retry_hook(src, retries);
-#endif
-		CHECK_FOR_INTERRUPTS();
-		if (retries > 100)
-			pg_usleep(100);
-	}
-}
 
 /* ----------------------------------------------------------------------
  * Trace: ring, tag, marker queue
@@ -4784,12 +4734,164 @@ pg_wait_event_tracing_bench_trace(PG_FUNCTION_ARGS)
  * an event of their own.  No real key is negative.
  *
  * The reader consists of the two SQL functions, with its helpers inlined
- * into them, and has no static variable: it leaves the code of the capture
- * and drain paths, and its placement, as it was.
+ * into them, and has no static variable.  It raises errors only in functions
+ * that raised errors before: an error report in a function of its own adds
+ * that function's name to the constant data, which GCC places ahead of the
+ * names the capture and drain code refers to.  So the reader leaves the code
+ * of the capture and drain paths, and its placement, as it was.
  */
 #define PWET_KEY_LWLOCK_OVERFLOW (-1)
 #define PWET_KEY_FLAT_OVERFLOW (-2)
 #define PWET_KEY_DROPPED (-3)
+
+/*
+ * Reading a ledger.  A reader takes no lock: it reads a part of a ledger
+ * between two loads of changecount and keeps what it read only if the count
+ * was even before and is unchanged after, that is, if no writer bracket
+ * (pwet_ledger_begin(), pwet_ledger_end()) overlapped it; otherwise it reads
+ * that part again.  Interrupts are checked between retries, so a writer
+ * stalled inside its bracket cannot make the reader uncancellable.  That
+ * holds only if the caller holds no LWLock (CHECK_FOR_INTERRUPTS() does
+ * nothing while interrupts are held), so a caller must not hold one,
+ * pwet_lock included, while it reads.  After 100 retries on one ledger the
+ * reader sleeps 100 us before each further one; pg_usleep() reports no wait
+ * event, so a reader that waits for a writer stopped for good (SIGSTOP, a
+ * debugger) shows none in pg_stat_activity.  The caller gets the ledger from
+ * the slot's ledger_ptr, read under pwet_lock (as pwet_totals_scan() does)
+ * or followed by a read barrier, so that the ledger header the publisher
+ * initialized is seen.
+ */
+
+/* Count a retry on src; wait a little once there have been many */
+static pg_always_inline void
+pwet_ledger_read_retry(PwetLedger *src, int *retries)
+{
+	(*retries)++;
+#ifdef USE_ASSERT_CHECKING
+	pwet_test_ledger_retries++;
+	if (pwet_test_ledger_retry_hook != NULL)
+		pwet_test_ledger_retry_hook(src, *retries);
+#endif
+	CHECK_FOR_INTERRUPTS();
+	if (*retries > 100)
+		pg_usleep(100);
+}
+
+/* Start reading src: wait until its changecount is even, and return it */
+static pg_always_inline uint32
+pwet_ledger_read_begin(PwetLedger *src, int *retries)
+{
+	for (;;)
+	{
+		uint32		cc = pg_atomic_read_u32(&src->changecount);
+
+		if ((cc & 1) == 0)
+		{
+			pg_read_barrier();
+			return cc;
+		}
+		pwet_ledger_read_retry(src, retries);
+	}
+}
+
+/* Finish reading src, started at cc: true if what was read can be kept */
+static pg_always_inline bool
+pwet_ledger_read_end(PwetLedger *src, uint32 cc, int *retries)
+{
+#ifdef USE_ASSERT_CHECKING
+	if (pwet_test_ledger_copy_hook != NULL)
+		pwet_test_ledger_copy_hook(src);
+#endif
+	pg_read_barrier();
+	if (pg_atomic_read_u32(&src->changecount) == cc)
+		return true;
+	pwet_ledger_read_retry(src, retries);
+	return false;
+}
+
+/* Dictionary cells read in one bracket, scanned in place */
+#define PWET_LEDGER_READ_CELLS 1024
+
+/*
+ * Read one ledger (src) for the totals views, without a lock.
+ *
+ * head gets the header and, if events, the flat pairs: sizeof(PwetLedger)
+ * plus pwet_nflat pairs, read in one bracket.  If events, cells (room for
+ * max_tranches) gets the dictionary cells in use, and their number is
+ * returned; otherwise the dictionary is not read and 0 is returned.  -1
+ * means that the ledger is not laid out as this process would lay it out;
+ * the caller raises the error.
+ *
+ * The dictionary is read PWET_LEDGER_READ_CELLS cells at a time, each part in
+ * a bracket of its own, so a writer's batch makes the reader read again only
+ * the part it overlapped.  A part is scanned in place and only the cells in
+ * use are copied.  Cells are never cleared or moved, so the cells found in
+ * earlier parts are still in use; once as many cells have been found as
+ * num_used read in the bracket of the latest part, the cells not scanned yet
+ * were all empty then, and the scan stops.  A ledger with no cell in use is
+ * not scanned.  Each pair is thus read as it was at one moment of the read,
+ * which is all the sums need: each counter only grows, and the totals are
+ * not a snapshot across ledgers either.
+ */
+static pg_always_inline int
+pwet_ledger_read(PwetLedger *src, PwetLedger *head, PwetLedgerCell *cells,
+				 bool events)
+{
+	PwetLedgerCell *src_cells = pwet_ledger_cells(src);
+	Size		len = sizeof(PwetLedger);
+	int			retries = 0;
+	int			ncells = 0;
+	uint32		num_used;
+	uint32		cc;
+
+	if (events)
+		len += (Size) pwet_nflat * sizeof(PwetTotal);
+	do
+	{
+		cc = pwet_ledger_read_begin(src, &retries);
+		memcpy(head, src, len);
+	} while (!pwet_ledger_read_end(src, cc, &retries));
+
+	/* set at allocation and never changed; at most max_tranches cells used */
+	if (head->nflat != pwet_nflat ||
+		head->hash_size != pwet_ledger_hash_size ||
+		head->num_used > (uint32) pwet_max_tranches)
+		return -1;
+	if (!events)
+		return 0;
+
+	num_used = head->num_used;
+	for (int start = 0;
+		 start < pwet_ledger_hash_size && (uint32) ncells < num_used;
+		 start += PWET_LEDGER_READ_CELLS)
+	{
+		int			end = Min(start + PWET_LEDGER_READ_CELLS,
+							  pwet_ledger_hash_size);
+		int			n;
+
+		do
+		{
+			cc = pwet_ledger_read_begin(src, &retries);
+			n = ncells;
+			num_used = src->num_used;
+			for (int j = start; j < end; j++)
+			{
+				if (src_cells[j].tranche_plus1 == 0)
+					continue;
+				if (n < pwet_max_tranches)
+					cells[n] = src_cells[j];
+				n++;
+			}
+		} while (!pwet_ledger_read_end(src, cc, &retries));
+
+		/* the cells found so far are in use, so num_used counts them */
+		if (num_used > (uint32) pwet_max_tranches || (uint32) n > num_used)
+			return -1;
+		ncells = n;
+	}
+
+	return ncells;
+}
 
 /* The sum of one LWLock tranche over all ledgers; tranche_id is the key */
 typedef struct PwetTrancheTotal
@@ -4801,8 +4903,9 @@ typedef struct PwetTrancheTotal
 /*
  * The sum of all ledgers (pwet_totals_scan()).  Sparse: the flat events have
  * one pair each (their number comes from the running binary), and of the
- * LWLock tranches only those that some ledger holds are there, in id order.
- * A sum that would not fit a bigint is left as it was and flagged.
+ * LWLock tranches only those that some ledger holds are there, in id order;
+ * both only for the totals view (events), not for the info view.  A sum that
+ * would not fit a bigint is left as it was and flagged.
  */
 typedef struct PwetTotalsScan
 {
@@ -4815,7 +4918,8 @@ typedef struct PwetTotalsScan
 	PwetTotal	flat_overflow;
 	PwetTotal	dropped;
 	uint64		xact[3];		/* by PWET_XACT_* */
-	bool		events_overflow;	/* some event's sum is not a bigint */
+	bool		refused;		/* a sum of the totals view is not a bigint */
+	int64		refused_key;	/* the event key of the first such sum */
 	bool		lwlock_overflow_overflow;
 	bool		flat_overflow_overflow;
 	bool		dropped_overflow;
@@ -4841,6 +4945,33 @@ pwet_count_sum(uint64 *a, uint64 b)
 		return false;
 	*a += b;
 	return true;
+}
+
+/* A sum of the totals view did not fit a bigint; remember the first key */
+static pg_always_inline void
+pwet_totals_refuse(PwetTotalsScan *scan, int64 key)
+{
+	if (!scan->refused)
+	{
+		scan->refused = true;
+		scan->refused_key = key;
+	}
+}
+
+/* The wait_event_info of a dense index (the inverse of pwet_event_index()) */
+static pg_always_inline uint32
+pwet_flat_info(int idx)
+{
+	for (int i = 0; i < (int) PWET_NUM_DENSE_CLASSES; i++)
+	{
+		uint32		class_id = pwet_dense_classes[i].class_id;
+		int			base = pwet_class_base[class_id >> 24];
+
+		if (idx >= base && idx < base + pwet_class_n[class_id >> 24])
+			return class_id | (uint32) (idx - base);
+	}
+	Assert(false);
+	return 0;
 }
 
 /*
@@ -4876,36 +5007,42 @@ pwet_sort_tranche_totals(PwetTrancheTotal *totals, int n)
 }
 
 /*
- * Sum every ledger into *scan, in the caller's memory context.  The calling
- * session first accounts what it has buffered and its pending transaction
- * ends, so it sees its own waits.
+ * Sum every ledger into *scan, in the caller's memory context: with events
+ * (the totals view) the flat events and the tranches too, without (the info
+ * view) only the header of each ledger.  The calling session first accounts
+ * what it has buffered and its pending transaction ends, so it sees its own
+ * waits.
  *
- * Cost.  Every ledger is copied whole (pwet_ledger_read(): no lock, retried
- * while its writer is inside a bracket), so a scan costs one ledger copy,
- * pwet_nflat pair additions and hash_size cell tests per ProcNumber that has
- * a ledger, one hash probe per occupied cell, and a sort of the distinct
- * tranches seen.  Nothing depends on the range of tranche ids: no array or
- * loop is indexed by tranche id.  Finding the ledgers walks the control table
- * once under the shared lock, PWET_NUM_SLOTS pointer loads.
+ * Cost.  Finding the ledgers walks the control table once under the shared
+ * lock, PWET_NUM_SLOTS pointer loads.  Each ledger is then read without a
+ * lock (pwet_ledger_read()).  Without events that is its header, 96 bytes.
+ * With events it is the header and the pwet_nflat flat pairs, which are
+ * summed, and the dictionary up to the last cell in use (none if no cell is
+ * in use): hash_size cell tests at most, in place, a copy and a hash probe
+ * per cell in use; then the distinct tranches seen are sorted.  Nothing
+ * depends on the range of tranche ids: no array or loop is indexed by
+ * tranche id.
  *
  * An invalid ledger is counted, and its values are still summed so that the
  * info view can show them.  Without any ledger the stats DSA area is not
  * attached, so a reader does not create it.
  */
 static pg_always_inline void
-pwet_totals_scan(PwetTotalsScan *scan)
+pwet_totals_scan(PwetTotalsScan *scan, bool events)
 {
 	dsa_pointer *ptrs;
 	int			nptrs = 0;
-	PwetLedger *copy;
+	PwetLedger *head;
+	PwetLedgerCell *cells = NULL;
 	HASHCTL		ctl;
-	HTAB	   *htab;
+	HTAB	   *htab = NULL;
 	HASH_SEQ_STATUS hstat;
 	PwetTrancheTotal *t;
 	int			i;
 
 	memset(scan, 0, sizeof(*scan));
-	scan->flat = palloc0_array(PwetTotal, Max(pwet_nflat, 1));
+	if (events)
+		scan->flat = palloc0_array(PwetTotal, Max(pwet_nflat, 1));
 
 	pwet_sync_self();
 	pwet_ledger_flush_xacts();
@@ -4936,82 +5073,97 @@ pwet_totals_scan(PwetTotalsScan *scan)
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("could not attach to the wait event statistics memory")));
 
-	ctl.keysize = sizeof(uint16);
-	ctl.entrysize = sizeof(PwetTrancheTotal);
-	ctl.hcxt = CurrentMemoryContext;
-	htab = hash_create("pg_wait_event_tracing tranche totals", 64, &ctl,
-					   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	if (events)
+	{
+		ctl.keysize = sizeof(uint16);
+		ctl.entrysize = sizeof(PwetTrancheTotal);
+		ctl.hcxt = CurrentMemoryContext;
+		htab = hash_create("pg_wait_event_tracing tranche totals", 64, &ctl,
+						   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		head = palloc(sizeof(PwetLedger) +
+					  (Size) pwet_nflat * sizeof(PwetTotal));
+		cells = palloc_array(PwetLedgerCell, pwet_max_tranches);
+	}
+	else
+		head = palloc(sizeof(PwetLedger));
 
-	copy = palloc(pwet_ledger_size());
 	for (i = 0; i < nptrs; i++)
 	{
-		PwetTotal  *flat;
-		PwetLedgerCell *cells;
+		int			ncells;
 		uint64		x[3];
 		int			j;
 
 		CHECK_FOR_INTERRUPTS();
-		pwet_ledger_read(dsa_get_address(pwet_stats_dsa, ptrs[i]), copy);
-
-		/* set at allocation and never changed; the copy was accepted */
-		if (copy->nflat != pwet_nflat ||
-			copy->hash_size != pwet_ledger_hash_size ||
-			copy->num_used > (uint32) pwet_ledger_hash_size)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("a lifetime wait event ledger has an unexpected layout")));
+		ncells = pwet_ledger_read(dsa_get_address(pwet_stats_dsa, ptrs[i]),
+								  head, cells, events);
+		if (ncells < 0)
+			elog(ERROR, "a lifetime wait event ledger has an unexpected layout");
 
 		scan->ledgers++;
-		if (copy->invalid)
+		if (head->invalid)
 			scan->invalid_ledgers++;
 
-		flat = pwet_ledger_flat(copy);
-		for (j = 0; j < pwet_nflat; j++)
+		if (events)
 		{
-			if (flat[j].calls != 0 &&
-				!pwet_total_sum(&scan->flat[j], &flat[j]))
-				scan->events_overflow = true;
+			PwetTotal  *flat = pwet_ledger_flat(head);
+
+			for (j = 0; j < pwet_nflat; j++)
+			{
+				if (flat[j].calls != 0 &&
+					!pwet_total_sum(&scan->flat[j], &flat[j]))
+					pwet_totals_refuse(scan, (int64) pwet_flat_info(j));
+			}
+
+			for (j = 0; j < ncells; j++)
+			{
+				uint16		id;
+				bool		found;
+
+				if (cells[j].total.calls == 0)
+					continue;
+				/* a cell in use holds tranche_plus1 from 1 to 65536 */
+				if (cells[j].tranche_plus1 - 1 > (uint32) PG_UINT16_MAX)
+					elog(ERROR, "a lifetime wait event ledger has an unexpected tranche id %u",
+						 cells[j].tranche_plus1 - 1);
+				id = (uint16) (cells[j].tranche_plus1 - 1);
+				t = hash_search(htab, &id, HASH_ENTER, &found);
+				if (!found)
+					memset(&t->total, 0, sizeof(t->total));
+				if (!pwet_total_sum(&t->total, &cells[j].total))
+					pwet_totals_refuse(scan, (int64) (PG_WAIT_LWLOCK | id));
+			}
 		}
 
-		cells = pwet_ledger_cells(copy);
-		for (j = 0; j < pwet_ledger_hash_size; j++)
+		if (!pwet_total_sum(&scan->lwlock_overflow, &head->lwlock_overflow))
 		{
-			uint16		id;
-			bool		found;
-
-			if (cells[j].tranche_plus1 == 0 || cells[j].total.calls == 0)
-				continue;
-			if (cells[j].tranche_plus1 > (uint32) PG_UINT16_MAX + 1)
-				ereport(ERROR,
-						(errcode(ERRCODE_DATA_CORRUPTED),
-						 errmsg("a lifetime wait event ledger has an unexpected tranche id %u",
-								cells[j].tranche_plus1 - 1)));
-			id = (uint16) (cells[j].tranche_plus1 - 1);
-			t = hash_search(htab, &id, HASH_ENTER, &found);
-			if (!found)
-				memset(&t->total, 0, sizeof(t->total));
-			if (!pwet_total_sum(&t->total, &cells[j].total))
-				scan->events_overflow = true;
-		}
-
-		if (!pwet_total_sum(&scan->lwlock_overflow, &copy->lwlock_overflow))
 			scan->lwlock_overflow_overflow = true;
-		if (!pwet_total_sum(&scan->flat_overflow, &copy->flat_overflow))
+			pwet_totals_refuse(scan, PWET_KEY_LWLOCK_OVERFLOW);
+		}
+		if (!pwet_total_sum(&scan->flat_overflow, &head->flat_overflow))
+		{
 			scan->flat_overflow_overflow = true;
-		if (!pwet_total_sum(&scan->dropped, &copy->dropped))
+			pwet_totals_refuse(scan, PWET_KEY_FLAT_OVERFLOW);
+		}
+		if (!pwet_total_sum(&scan->dropped, &head->dropped))
+		{
 			scan->dropped_overflow = true;
+			pwet_totals_refuse(scan, PWET_KEY_DROPPED);
+		}
 
-		x[PWET_XACT_COMMIT] = copy->xact_commit;
-		x[PWET_XACT_ABORT] = copy->xact_abort;
-		x[PWET_XACT_PREPARE] = copy->xact_prepare;
+		x[PWET_XACT_COMMIT] = head->xact_commit;
+		x[PWET_XACT_ABORT] = head->xact_abort;
+		x[PWET_XACT_PREPARE] = head->xact_prepare;
 		for (j = 0; j < 3; j++)
 		{
 			if (!pwet_count_sum(&scan->xact[j], x[j]))
 				scan->xact_overflow[j] = true;
 		}
 	}
-	pfree(copy);
+	pfree(head);
 	pfree(ptrs);
+	if (!events)
+		return;
+	pfree(cells);
 
 	/* the tranches seen, in id order */
 	scan->ntranches = (int) hash_get_num_entries(htab);
@@ -5028,13 +5180,17 @@ pwet_totals_scan(PwetTotalsScan *scan)
 /*
  * Names of the registered custom (Extension and InjectionPoint) wait events.
  *
- * Names are resolved only for keys known to resolve.  The built-in classes
- * never raise an error in the resolvers.  A LWLock tranche id enters a
- * ledger only from a completed wait on a lock of that tranche, and tranche
- * registrations are never removed, so it resolves as well.  A custom event
- * id is resolved only through the table of the names currently registered:
- * the resolver that takes an id raises an error for an unknown one, so an id
- * missing from that table gets a placeholder name.
+ * Names are resolved only for keys known to resolve, or as far as possible.
+ * The built-in classes never raise an error in the resolvers.  An LWLock
+ * tranche id resolves if every wait reported with it came from a lock:
+ * LWLockInitialize() accepts only a registered tranche, and registrations
+ * are never removed.  A module that reports PG_WAIT_LWLOCK | id itself, with
+ * an id it never registered, makes the core resolver raise an error, and as
+ * ledgers are never cleared the totals view then fails until the server
+ * restarts; avoiding that needs a resolver in core that does not raise.  A
+ * custom event id is resolved only through the table of the names currently
+ * registered: the resolver that takes an id raises an error for an unknown
+ * one, so an id missing from that table gets a placeholder name.
  */
 typedef struct PwetCustomName
 {
@@ -5094,6 +5250,8 @@ pwet_totals_put_row(ReturnSetInfo *rsinfo, const char *type, const char *name,
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 }
 
+PG_FUNCTION_INFO_V1(pg_stat_get_wait_event_totals);
+
 /*
  * pg_stat_get_wait_event_totals(OUT wait_event_type text, OUT wait_event text,
  *		OUT event_key bigint, OUT calls bigint, OUT total_time_ms float8,
@@ -5118,7 +5276,7 @@ pg_stat_get_wait_event_totals(PG_FUNCTION_ARGS)
 
 	InitMaterializedSRF(fcinfo, 0);
 
-	pwet_totals_scan(&scan);
+	pwet_totals_scan(&scan, true);
 
 	if (scan.invalid_ledgers > 0)
 		ereport(ERROR,
@@ -5126,11 +5284,12 @@ pg_stat_get_wait_event_totals(PG_FUNCTION_ARGS)
 				 errmsg("wait event totals are invalid: %lld lifetime ledger(s) exceeded the bigint range",
 						(long long) scan.invalid_ledgers),
 				 errhint("See pg_stat_wait_event_totals_info; the totals are valid again only after a server restart.")));
-	if (scan.events_overflow || scan.lwlock_overflow_overflow ||
-		scan.flat_overflow_overflow || scan.dropped_overflow)
+	if (scan.refused)
 		ereport(ERROR,
 				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("wait event totals exceed the bigint range")));
+				 errmsg("wait event totals exceed the bigint range"),
+				 errdetail("The first sum found out of range is that of event key %lld.",
+						   (long long) scan.refused_key)));
 
 	for (i = 0; i < (int) PWET_NUM_DENSE_CLASSES; i++)
 	{
@@ -5161,7 +5320,10 @@ pg_stat_get_wait_event_totals(PG_FUNCTION_ARGS)
 				for (int k = 0; k < ncustom; k++)
 				{
 					if (custom[k].info == info)
+					{
 						name = custom[k].name;
+						break;
+					}
 				}
 			}
 			else
@@ -5178,9 +5340,12 @@ pg_stat_get_wait_event_totals(PG_FUNCTION_ARGS)
 	for (i = 0; i < scan.ntranches; i++)
 	{
 		uint32		info = PG_WAIT_LWLOCK | scan.tranches[i].tranche_id;
+		const char *name = pgstat_get_wait_event(info);
 
-		pwet_totals_put_row(rsinfo, "LWLock", pgstat_get_wait_event(info),
-							(int64) info, &scan.tranches[i].total);
+		if (name == NULL)
+			name = psprintf("unknown_%u", (uint32) scan.tranches[i].tranche_id);
+		pwet_totals_put_row(rsinfo, "LWLock", name, (int64) info,
+							&scan.tranches[i].total);
 	}
 
 	pwet_totals_put_row(rsinfo, "LWLock", "(overflow)",
@@ -5192,6 +5357,8 @@ pg_stat_get_wait_event_totals(PG_FUNCTION_ARGS)
 
 	PG_RETURN_VOID();
 }
+
+PG_FUNCTION_INFO_V1(pg_stat_get_wait_event_totals_info);
 
 /*
  * pg_stat_get_wait_event_totals_info(OUT lwlock_overflow_calls bigint, ...)
@@ -5216,7 +5383,7 @@ pg_stat_get_wait_event_totals_info(PG_FUNCTION_ARGS)
 
 	InitMaterializedSRF(fcinfo, 0);
 
-	pwet_totals_scan(&scan);
+	pwet_totals_scan(&scan, false);
 
 	for (i = 0; i < PWET_NUM_SLOTS; i++)
 	{
@@ -5743,21 +5910,26 @@ pwet_test_ledger_pair(PwetLedger *l, int64 key)
 	return pwet_ledger_target(l, (uint32) key);
 }
 
-/* The pair of key in a copy, without admitting anything: zero if absent */
+/*
+ * The pair of key in what pwet_ledger_read() returned (head with the flat
+ * pairs, and the cells in use): zero if absent
+ */
 static PwetTotal
-pwet_test_ledger_get(PwetLedger *copy, int64 key)
+pwet_test_ledger_get(PwetLedger *head, PwetLedgerCell *cells, int ncells,
+					 int64 key)
 {
 	PwetTotal	zero = {0, 0};
 
 	if (key >= 0 && pwet_event_index((uint32) key) == PWET_IDX_LWLOCK)
 	{
-		bool		insert;
-		PwetLedgerCell *cell = pwet_ledger_find_cell(copy, (uint16) key,
-													 &insert);
-
-		return (cell != NULL && !insert) ? cell->total : zero;
+		for (int i = 0; i < ncells; i++)
+		{
+			if (cells[i].tranche_plus1 == (uint32) (uint16) key + 1)
+				return cells[i].total;
+		}
+		return zero;
 	}
-	return *pwet_test_ledger_pair(copy, key);
+	return *pwet_test_ledger_pair(head, key);
 }
 
 /* A full writer bracket around one completed wait (or n of them) */
@@ -5934,18 +6106,33 @@ pwet_test_hook_release(PwetLedger *src, int retries)
 		pg_atomic_write_u32(&src->changecount, pwet_test_hook_release_value);
 }
 
+/*
+ * Read this process's own ledger as the totals view reads every ledger, and
+ * return the retries and the calls of key
+ */
 static Datum
-pwet_test_read_result(FunctionCallInfo fcinfo, PwetLedger *copy, int64 key,
-					  int retries)
+pwet_test_read_result(FunctionCallInfo fcinfo, PwetLedger *l, int64 key)
 {
+	PwetLedger *head = palloc(sizeof(PwetLedger) +
+							  (Size) pwet_nflat * sizeof(PwetTotal));
+	PwetLedgerCell *cells = palloc_array(PwetLedgerCell, pwet_max_tranches);
+	int			before = pwet_test_ledger_retries;
+	int			ncells;
+	PwetTotal	pair;
 	TupleDesc	tupdesc;
 	Datum		values[2];
 	bool		nulls[2] = {0};
 
+	ncells = pwet_ledger_read(l, head, cells, true);
+	pwet_test_ledger_copy_hook = NULL;
+	pwet_test_ledger_retry_hook = NULL;
+	PWET_TEST_CHECK(ncells >= 0);
+	pair = pwet_test_ledger_get(head, cells, ncells, key);
+
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "return type must be a row type");
-	values[0] = Int32GetDatum(retries);
-	values[1] = Int64GetDatum((int64) pwet_test_ledger_get(copy, key).calls);
+	values[0] = Int32GetDatum(pwet_test_ledger_retries - before);
+	values[1] = Int64GetDatum((int64) pair.calls);
 	return HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls));
 }
 
@@ -5953,25 +6140,19 @@ pwet_test_read_result(FunctionCallInfo fcinfo, PwetLedger *copy, int64 key,
  * pwet_test_ledger_torn_read(key bigint, OUT retries int, OUT calls bigint)
  *
  * Read this process's own ledger while a complete writer bracket lands
- * between the copy and its closing changecount check: the copy is rejected
- * and retried exactly once, and the accepted one shows the extra call.
+ * between the copy of the first part (header and flat pairs) and its closing
+ * changecount check: that part is rejected and read again exactly once, and
+ * what is kept shows the extra call.
  */
 Datum
 pwet_test_ledger_torn_read(PG_FUNCTION_ARGS)
 {
 	int64		key = PG_GETARG_INT64(0);
 	PwetLedger *l = pwet_test_my_ledger();
-	PwetLedger *copy = palloc(pwet_ledger_size());
-	int			before;
 
 	pwet_test_hook_key = key;
 	pwet_test_ledger_copy_hook = pwet_test_hook_torn;
-	before = pwet_test_ledger_retries;
-	pwet_ledger_read(l, copy);
-	pwet_test_ledger_copy_hook = NULL;
-
-	return pwet_test_read_result(fcinfo, copy, key,
-								 pwet_test_ledger_retries - before);
+	return pwet_test_read_result(fcinfo, l, key);
 }
 
 /*
@@ -5987,9 +6168,8 @@ pwet_test_ledger_odd_read(PG_FUNCTION_ARGS)
 {
 	int64		key = PG_GETARG_INT64(0);
 	PwetLedger *l = pwet_test_my_ledger();
-	PwetLedger *copy = palloc(pwet_ledger_size());
 	uint32		cc = pg_atomic_read_u32(&l->changecount);
-	int			before;
+	Datum		result;
 
 	PWET_TEST_CHECK((cc & 1) == 0);
 	pg_atomic_write_u32(&l->changecount, cc + 1);
@@ -5997,13 +6177,10 @@ pwet_test_ledger_odd_read(PG_FUNCTION_ARGS)
 	pwet_test_hook_release_at = PG_GETARG_INT32(1);
 	pwet_test_hook_release_value = cc + 2;
 	pwet_test_ledger_retry_hook = pwet_test_hook_release;
-	before = pwet_test_ledger_retries;
-	pwet_ledger_read(l, copy);
-	pwet_test_ledger_retry_hook = NULL;
+	result = pwet_test_read_result(fcinfo, l, key);
 
 	PWET_TEST_CHECK((pg_atomic_read_u32(&l->changecount) & 1) == 0);
-	return pwet_test_read_result(fcinfo, copy, key,
-								 pwet_test_ledger_retries - before);
+	return result;
 }
 
 #endif							/* USE_ASSERT_CHECKING */

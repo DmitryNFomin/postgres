@@ -512,7 +512,8 @@ SKIP:
 	# ledger of its ProcNumber gains exactly the three commits.  (Before, the
 	# catch dropped them.)  The SET's own transaction ends after the forced
 	# off, without a payload, and is not counted.  The count is read from the
-	# totals, which sum all ledgers: no other session captures here.
+	# totals, which sum all ledgers: no other session commits while
+	# capturing here.
 	$T = $node->background_psql('postgres', on_error_stop => 0);
 	$T->query_safe('SET pg_wait_event_tracing.drain_at_idle = off');
 	my $commits = 'SELECT xact_commit FROM pg_stat_wait_event_totals_info';

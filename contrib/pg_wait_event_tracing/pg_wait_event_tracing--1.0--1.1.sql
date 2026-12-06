@@ -21,7 +21,10 @@
 -- A ledger is about 20 kB at the default max_tranches (192) and about 3 MB at
 -- its maximum (65534), per ProcNumber that has ever captured, and stays
 -- allocated in dynamic shared memory while the server runs.  Reading the
--- totals copies every ledger; the info view shows how many there are.
+-- totals reads every ledger, its tranche dictionary up to the last tranche
+-- in use included, so the cost grows with the number of ledgers and with
+-- max_tranches; the info view reads only the fixed part of each ledger and
+-- shows how many ledgers there are.
 --
 -- NOTE: version 1.1 is not final.  The remaining objects of this version
 -- (reset, snapshot, diff and report) are added to this same script before it

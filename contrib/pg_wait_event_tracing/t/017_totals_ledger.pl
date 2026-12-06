@@ -16,7 +16,9 @@
 #  - waits core dropped (a burst with no interrupt check) are in the dropped
 #    row (-3) and in the info view, and with the kept ones cover the burst;
 #  - an unregistered custom wait event gets a placeholder name, the unnamed
-#    built-in Extension event its core name.
+#    built-in Extension event its core name;
+#  - a dictionary of 2048 cells, read in two parts: tranches with cells in
+#    both parts, and a ledger whose only tranche is in the first part.
 #
 # With assertions, through assert-build-only entry points (declared here,
 # never in the installed script):
@@ -28,8 +30,8 @@
 #  - a writer stalled for good (odd count) cannot make a totals reader
 #    uncancellable;
 #  - counters crossing 2^32, changecount rollover;
-#  - sums over several ledgers beyond bigint: the totals raise an error, the
-#    info view shows NULL for such a sum;
+#  - sums over several ledgers beyond bigint: the totals raise an error that
+#    names the key, the info view shows NULL for such a sum;
 #  - a counter that would exceed bigint makes the ledger invalid: the totals
 #    raise an error, the info view still shows it, and a statistics reset
 #    does not repair it.
@@ -109,6 +111,12 @@ is( $node->safe_psql(
 	'no ledger yet: only the three reserved rows');
 is(info("ledgers || ' ' || invalid_ledgers || ' ' || capturing_backends"),
 	'0 0 0', 'no ledger, nothing invalid, nobody captures');
+is( $node->safe_psql(
+		'postgres',
+		q(SELECT count(*) FROM pg_dsm_registry_allocations
+		  WHERE name LIKE 'pg_wait_event_tracing%')),
+	'0',
+	'reading both views without a ledger creates no DSM allocation');
 
 my $s = $node->background_psql('postgres');
 $s->query_safe('SET pg_wait_event_tracing.capture = stats');
@@ -229,7 +237,7 @@ my $upn = $tpn;
 # ---------------------------------------------------------------------
 SKIP:
 {
-	skip 'test entry points exist only in assert-enabled builds', 24
+	skip 'test entry points exist only in assert-enabled builds', 26
 	  unless $assert;
 
 	my ($ret, $out, $err) =
@@ -322,6 +330,7 @@ SKIP:
 	  $node->psql('postgres', 'SELECT * FROM pg_stat_wait_event_totals');
 	isnt($ret, 0, 'an event sum beyond bigint: the totals raise an error');
 	like($err, qr/exceed the bigint range/, '...saying so');
+	like($err, qr/is that of event key $key\./, '...naming the key');
 	foreach my $sess ($s, $w)
 	{
 		$sess->query_safe("SELECT pwet_test_ledger_set($key, 0, 0)");
@@ -331,6 +340,7 @@ SKIP:
 	($ret, $out, $err) =
 	  $node->psql('postgres', 'SELECT * FROM pg_stat_wait_event_totals');
 	isnt($ret, 0, 'an overflow-row sum beyond bigint: the totals raise an error');
+	like($err, qr/is that of event key -1\./, '...naming the overflow row');
 	is( info(
 			'(lwlock_overflow_calls IS NULL AND lwlock_overflow_time_ms IS NULL)::text
 			 || \' \' || (flat_overflow_calls IS NOT NULL) || \' \' || invalid_ledgers'
@@ -371,6 +381,49 @@ SKIP:
 
 $u->quit;
 $s->quit;
+
+# ---------------------------------------------------------------------
+# Every build: a dictionary read in parts
+# ---------------------------------------------------------------------
+# With max_tranches = 1024 a ledger has 2048 dictionary cells, which the
+# totals read 1024 at a time.  Tranche id t has its home cell at
+# t * 2654435761 modulo 2048.  The restart also ends the invalid ledger.
+$node->append_conf('postgresql.conf',
+	'pg_wait_event_tracing.max_tranches = 1024');
+$node->restart;
+my $v = $node->background_psql('postgres');
+$v->query_safe('SET pg_wait_event_tracing.capture = stats');
+my $wide = $v->query_safe(
+	q(SELECT array_to_string(test_wait_totals_new_tranches(40, 'pwet017w'), ',')));
+is( $v->query_safe(
+		qq(SELECT count(DISTINCT (id::bigint * 2654435761 % 2048) / 1024)
+		   FROM unnest('{$wide}'::int[]) id)),
+	'2',
+	'the 40 new tranches have their home cells in both parts');
+$v->query_safe("SELECT test_wait_totals_emit_lwlock('{$wide}', 3)");
+my $WIDE = qq(SELECT count(*) || ' ' || sum(t.calls)
+			  FROM pg_stat_wait_event_totals t
+			  JOIN unnest('{$wide}'::int[]) a(id)
+				ON t.event_key = 16777216 + a.id);
+is($v->query_safe($WIDE), '40 120',
+	'all 40 tranches have their rows, with their waits');
+
+# A second ledger whose only tranche has its cell in the first part.
+my $first = $v->query_safe(
+	qq(SELECT id FROM unnest('{$wide}'::int[]) id
+	   WHERE id::bigint * 2654435761 % 2048 < 1024 LIMIT 1));
+my $x = $node->background_psql('postgres');
+$x->query_safe('SET pg_wait_event_tracing.capture = stats');
+$x->query_safe("SELECT test_wait_totals_emit_lwlock('{$first}', 5)");
+is( $x->query_safe(
+		qq(SELECT calls FROM pg_stat_wait_event_totals
+		   WHERE event_key = 16777216 + $first)),
+	'8',
+	'the second ledger adds its five waits on that tranche');
+is($x->query_safe($WIDE), '40 125',
+	'the 40 rows now hold 125 waits');
+$x->quit;
+$v->quit;
 $node->stop;
 
 done_testing();
