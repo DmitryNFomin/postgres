@@ -289,6 +289,14 @@ SELECT jsonb_typeof(pg_wait_event_snapshot()) AS snapshot_type;
 SELECT pg_stat_reset_wait_event_totals();
 ERROR:  permission denied for function pg_stat_reset_wait_event_totals
 RESET ROLE;
+-- Granted EXECUTE, a role that is not a superuser is still refused.
+GRANT EXECUTE ON FUNCTION pg_stat_reset_wait_event_totals() TO regress_pwet_stats;
+SET ROLE regress_pwet_stats;
+SELECT pg_stat_reset_wait_event_totals();
+ERROR:  permission denied to reset wait event totals
+DETAIL:  Only roles with the SUPERUSER attribute may reset wait event totals.
+RESET ROLE;
+REVOKE EXECUTE ON FUNCTION pg_stat_reset_wait_event_totals() FROM regress_pwet_stats;
 DROP ROLE regress_pwet_plain;
 DROP ROLE regress_pwet_stats;
 --
@@ -485,6 +493,8 @@ SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,calls}'
 ERROR:  the second snapshot has 1 value(s) that are not integers in the bigint range
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,calls}', '"7"'));
 ERROR:  the second snapshot has 1 value(s) that are not integers in the bigint range
+SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,calls}', '"x"'));
+ERROR:  the second snapshot has 1 value(s) that are not integers in the bigint range
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,event_key}', '4294967296'));
 ERROR:  the second snapshot has an event key outside the 32-bit range
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,event_key}', '-1'));
@@ -507,6 +517,8 @@ ERROR:  the second snapshot has 1 value(s) that are not integers in the bigint r
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{ledgers}', '"4"'));
 ERROR:  the second snapshot has 1 value(s) that are not integers in the bigint range
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{scan_start}', '1.5'));
+ERROR:  the second snapshot has a wall-clock time that is not a bigint
+SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{scan_start}', '"x"'));
 ERROR:  the second snapshot has a wall-clock time that is not a bigint
 SELECT * FROM pg_wait_event_diff('[]', :'b');
 ERROR:  the first argument is not a wait event snapshot

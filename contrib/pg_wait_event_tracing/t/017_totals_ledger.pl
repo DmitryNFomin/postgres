@@ -127,8 +127,8 @@ is( $node->safe_psql(
 my $s = $node->background_psql('postgres');
 $s->query_safe('SET pg_wait_event_tracing.capture = stats');
 $s->query_safe('SELECT test_wait_totals_emit(4)');
-is($s->query_safe($TOTAL), '4',
-	'the reading session sees its own four waits at once');
+is($s->query_safe($TOTAL),
+	'4', 'the reading session sees its own four waits at once');
 is(info('ledgers || \' \' || capturing_backends'),
 	'1 1', 'one ledger, one capturing process');
 
@@ -177,7 +177,8 @@ is(info('ledgers'), '2',
 # whatever this session's ledger holds: at most 16 fit, the rest go to the
 # overflow row, with count and time.
 my $tranches = $u->query_safe(
-	q(SELECT array_to_string(test_wait_totals_new_tranches(20, 'pwet017'), ',')));
+	q(SELECT array_to_string(test_wait_totals_new_tranches(20, 'pwet017'), ','))
+);
 my $TR = q(SELECT coalesce(sum(calls), 0) FROM pg_stat_wait_event_totals
 		   WHERE wait_event LIKE 'pwet017\_%');
 my $OVF = 'SELECT calls FROM pg_stat_wait_event_totals WHERE event_key = -1';
@@ -207,15 +208,16 @@ is( $u->query_safe(
 
 # Waits core dropped: a burst with no interrupt check overflows the buffer
 # of 2048 records.
-my $DROPPED = 'SELECT calls FROM pg_stat_wait_event_totals WHERE event_key = -3';
+my $DROPPED =
+  'SELECT calls FROM pg_stat_wait_event_totals WHERE event_key = -3';
 my $k0 = $u->query_safe($TOTAL);
 my $d0 = $u->query_safe($DROPPED);
 $u->query_safe('SELECT test_wait_totals_emit_burst(2100)');
 my $kept = $u->query_safe($TOTAL) - $k0;
 my $dropped = $u->query_safe($DROPPED) - $d0;
 cmp_ok($dropped, '>=', 52, "the burst dropped waits ($dropped)");
-cmp_ok($kept + $dropped, '>=', 2100,
-	"kept ($kept) and dropped ($dropped) waits cover the burst");
+cmp_ok($kept + $dropped,
+	'>=', 2100, "kept ($kept) and dropped ($dropped) waits cover the burst");
 is( $u->query_safe(
 		'SELECT t.calls = i.dropped_waits AND i.dropped_time_ms > 0
 		 FROM pg_stat_wait_event_totals t, pg_stat_wait_event_totals_info i
@@ -322,7 +324,8 @@ SKIP:
 		timed_out => \$timed_out);
 	$node->safe_psql('postgres',
 		"SELECT pwet_test_ledger_changecount($upn, " . ($cc + 2) . ")");
-	ok(!$timed_out, 'the reader of a stalled ledger returns instead of hanging');
+	ok(!$timed_out,
+		'the reader of a stalled ledger returns instead of hanging');
 	isnt($r2, 0, 'the reader of a stalled ledger fails');
 	like($e2, qr/statement timeout/, 'it was cancelled by statement_timeout');
 	is($node->safe_psql('postgres', "SELECT ($TOTAL) - $others"),
@@ -347,8 +350,8 @@ SKIP:
 	$s->query_safe("SELECT pwet_test_ledger_set($key, 0, 0)");
 	$s->query_safe("SELECT pwet_test_ledger_changecount($spn, 4294967292)");
 	$s->query_safe('SELECT test_wait_totals_emit(6)');
-	is($s->query_safe("SELECT ($TOTAL) - $others"), '6',
-		'counts right across the rollover');
+	is($s->query_safe("SELECT ($TOTAL) - $others"),
+		'6', 'counts right across the rollover');
 	my $after =
 	  $s->query_safe("SELECT pwet_test_ledger_changecount($spn, -1)");
 	cmp_ok($after, '<', 100, "changecount wrapped around (now $after)");
@@ -376,14 +379,16 @@ SKIP:
 	}
 	($ret, $out, $err) =
 	  $node->psql('postgres', 'SELECT * FROM pg_stat_wait_event_totals');
-	isnt($ret, 0, 'an overflow-row sum beyond bigint: the totals raise an error');
+	isnt($ret, 0,
+		'an overflow-row sum beyond bigint: the totals raise an error');
 	like($err, qr/is that of event key -1\./, '...naming the overflow row');
 	is( info(
 			'(lwlock_overflow_calls IS NULL AND lwlock_overflow_time_ms IS NULL)::text
 			 || \' \' || (flat_overflow_calls IS NOT NULL) || \' \' || invalid_ledgers'
 		),
 		'true true 0',
-		'the info view shows NULL for that sum, the rest, and no invalid ledger');
+		'the info view shows NULL for that sum, the rest, and no invalid ledger'
+	);
 	foreach my $sess ($s, $w)
 	{
 		$sess->query_safe('SELECT pwet_test_ledger_set(-1, 0, 0)');
@@ -402,26 +407,34 @@ SKIP:
 	($ret, $out, $err) =
 	  $node->psql('postgres', 'SELECT * FROM pg_stat_wait_event_totals');
 	isnt($ret, 0, 'an invalid ledger: the totals raise an error');
-	like($err, qr/1 lifetime ledger\(s\) exceeded the bigint range/,
+	like(
+		$err,
+		qr/1 lifetime ledger\(s\) exceeded the bigint range/,
 		'...naming the invalid ledger');
 	is(info('invalid_ledgers'), '1',
 		'the info view still works and shows the invalid ledger');
-	$node->safe_psql('postgres', 'SELECT pg_stat_reset_wait_event_timing_all()');
+	$node->safe_psql('postgres',
+		'SELECT pg_stat_reset_wait_event_timing_all()');
 	$s->query_safe('SELECT pg_stat_reset_wait_event_timing()');
 	$s->query_safe('SELECT test_wait_totals_emit(1)');
 	$s->query_safe('SELECT count(*) FROM pg_stat_wait_event_totals_info');
 	is(info('invalid_ledgers'), '1',
 		'a statistics reset does not repair an invalid ledger');
-	($ret) = $node->psql('postgres', 'SELECT * FROM pg_stat_wait_event_totals');
+	($ret) =
+	  $node->psql('postgres', 'SELECT * FROM pg_stat_wait_event_totals');
 	isnt($ret, 0, 'the totals still raise an error after the resets');
 	($ret, $out, $err) =
 	  $node->psql('postgres', 'SELECT pg_wait_event_snapshot()');
-	like($err, qr/1 lifetime ledger\(s\) exceeded the bigint range/,
+	like(
+		$err,
+		qr/1 lifetime ledger\(s\) exceeded the bigint range/,
 		'a snapshot raises the same error');
 	my $gen = info('reset_generation');
 	($ret, $out, $err) =
 	  $node->psql('postgres', 'SELECT pg_stat_reset_wait_event_totals()');
-	like($err, qr/1 lifetime ledger\(s\) exceeded the bigint range/,
+	like(
+		$err,
+		qr/1 lifetime ledger\(s\) exceeded the bigint range/,
 		'a reset of the totals refuses to run');
 	is(info('reset_generation'), $gen, '...and publishes nothing');
 }
@@ -441,7 +454,8 @@ $node->restart;
 my $v = $node->background_psql('postgres');
 $v->query_safe('SET pg_wait_event_tracing.capture = stats');
 my $wide = $v->query_safe(
-	q(SELECT array_to_string(test_wait_totals_new_tranches(40, 'pwet017w'), ',')));
+	q(SELECT array_to_string(test_wait_totals_new_tranches(40, 'pwet017w'), ','))
+);
 is( $v->query_safe(
 		qq(SELECT count(DISTINCT (id::bigint * 2654435761 % 2048) / 1024)
 		   FROM unnest('{$wide}'::int[]) id)),
@@ -452,8 +466,8 @@ my $WIDE = qq(SELECT count(*) || ' ' || sum(t.calls)
 			  FROM pg_stat_wait_event_totals t
 			  JOIN unnest('{$wide}'::int[]) a(id)
 				ON t.event_key = 16777216 + a.id);
-is($v->query_safe($WIDE), '40 120',
-	'all 40 tranches have their rows, with their waits');
+is($v->query_safe($WIDE),
+	'40 120', 'all 40 tranches have their rows, with their waits');
 
 # A second ledger whose only tranche has its cell in the first part.
 my $first = $v->query_safe(
@@ -467,8 +481,7 @@ is( $x->query_safe(
 		   WHERE event_key = 16777216 + $first)),
 	'8',
 	'the second ledger adds its five waits on that tranche');
-is($x->query_safe($WIDE), '40 125',
-	'the 40 rows now hold 125 waits');
+is($x->query_safe($WIDE), '40 125', 'the 40 rows now hold 125 waits');
 $x->quit;
 $v->quit;
 $node->stop;

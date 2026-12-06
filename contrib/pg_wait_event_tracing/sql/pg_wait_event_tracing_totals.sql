@@ -152,6 +152,12 @@ SET ROLE regress_pwet_stats;
 SELECT jsonb_typeof(pg_wait_event_snapshot()) AS snapshot_type;
 SELECT pg_stat_reset_wait_event_totals();
 RESET ROLE;
+-- Granted EXECUTE, a role that is not a superuser is still refused.
+GRANT EXECUTE ON FUNCTION pg_stat_reset_wait_event_totals() TO regress_pwet_stats;
+SET ROLE regress_pwet_stats;
+SELECT pg_stat_reset_wait_event_totals();
+RESET ROLE;
+REVOKE EXECUTE ON FUNCTION pg_stat_reset_wait_event_totals() FROM regress_pwet_stats;
 
 DROP ROLE regress_pwet_plain;
 DROP ROLE regress_pwet_stats;
@@ -261,6 +267,7 @@ SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,calls}'
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,calls}', '-1'));
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,calls}', '9223372036854775808'));
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,calls}', '"7"'));
+SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,calls}', '"x"'));
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,event_key}', '4294967296'));
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,0,event_key}', '-1'));
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events}',
@@ -273,6 +280,7 @@ SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{dropped}', '{"ca
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{scan_start_mono_ns}', '-1'));
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{ledgers}', '"4"'));
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{scan_start}', '1.5'));
+SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{scan_start}', '"x"'));
 SELECT * FROM pg_wait_event_diff('[]', :'b');
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events}', '[]'));
 SELECT * FROM pg_wait_event_diff(:'a', jsonb_set(:'b'::jsonb, '{events,4,calls}', '6'));

@@ -65,7 +65,8 @@ GRANT SELECT ON pg_stat_wait_event_totals TO pg_read_all_stats;
 -- reset's scan (stats_reset is its end), the top-level transactions that
 -- ended in capturing processes (parallel workers excluded), and how many
 -- ProcNumbers have a ledger.  Never raises an error for invalid accounting;
--- a column whose value does not fit a bigint is NULL.
+-- a column whose value does not fit a bigint, or came out below the reset
+-- baseline, is NULL.
 CREATE FUNCTION pg_stat_get_wait_event_totals_info(
     OUT incarnation text,
     OUT lwlock_overflow_calls bigint,
