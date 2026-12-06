@@ -16,7 +16,9 @@
 #  - waits core dropped (a burst with no interrupt check) are in the dropped
 #    row (-3) and in the info view, and with the kept ones cover the burst;
 #  - an unregistered custom wait event gets a placeholder name, the unnamed
-#    built-in Extension event its core name;
+#    built-in Extension event its core name, in the totals, in the
+#    per-process view and in the trace readers (own ring and another
+#    process's ring), without an error;
 #  - a dictionary of 2048 cells, read in two parts: tranches with cells in
 #    both parts, and a ledger whose only tranche is in the first part.
 #
@@ -231,8 +233,39 @@ is( $u->query_safe(
 		 WHERE event_key IN (117440512, 117440612)'),
 	'Extension/Extension:1,Extension/unknown_100:2',
 	'an unregistered custom event has a placeholder name');
-# The process's own statistics would try to name that id: go off, which
-# releases them (the ledger stays).
+is( $u->query_safe(
+		q(SELECT string_agg(wait_event_type || '/' || wait_event || ':' || calls, ',' ORDER BY wait_event)
+		  FROM pg_stat_wait_event_timing
+		  WHERE pid = pg_backend_pid()
+		    AND wait_event IN ('Extension', 'unknown_100'))),
+	'Extension/Extension:1,Extension/unknown_100:2',
+	'the per-process view names it the same way, without an error');
+
+# The trace readers: the session's own ring and, from another session, the
+# ring of its ProcNumber.
+my $tracer = $node->background_psql('postgres');
+$tracer->query_safe('SET pg_wait_event_tracing.capture = trace');
+$tracer->query_safe('SELECT test_wait_totals_emit_event(117440512 + 100, 2)');
+is( $tracer->query_safe(
+		q(SELECT wait_event_type || '/' || wait_event || ':' || count(*)
+		  FROM pg_get_backend_wait_event_trace()
+		  WHERE wait_event = 'unknown_100'
+		  GROUP BY wait_event_type, wait_event)),
+	'Extension/unknown_100:2',
+	'the own trace ring names it with the placeholder, without an error');
+my $trpn = $tracer->query_safe('SELECT test_wait_totals_procnumber()');
+is( $node->safe_psql(
+		'postgres',
+		qq(SELECT wait_event_type || '/' || wait_event || ':' || count(*)
+		   FROM pg_get_wait_event_trace($trpn)
+		   WHERE wait_event = 'unknown_100'
+		   GROUP BY wait_event_type, wait_event)),
+	'Extension/unknown_100:2',
+	"another session's reader of that ring too");
+$tracer->query_safe('SET pg_wait_event_tracing.capture = off');
+$tracer->quit;
+
+# Go off: the ledger stays, and nothing writes it any more (used below).
 $u->query_safe('SET pg_wait_event_tracing.capture = off');
 my $upn = $tpn;
 

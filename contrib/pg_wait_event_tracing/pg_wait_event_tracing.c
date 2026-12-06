@@ -3525,6 +3525,22 @@ pwet_sync_self(void)
 	pwet_reconcile_if_pending();
 }
 
+/*
+ * Names of wait events for the readers (pwet_event_name(), in "Instance
+ * totals" below): a custom event id that is not registered gets a
+ * placeholder name instead of an error.
+ */
+typedef struct PwetCustomName PwetCustomName;
+
+typedef struct PwetNames
+{
+	PwetCustomName *custom;
+	int			ncustom;		/* -1: not looked up yet */
+} PwetNames;
+
+static pg_always_inline const char *pwet_event_name(uint32 info,
+													PwetNames *names);
+
 /* ----------------------------------------------------------------------
  * SQL: readers
  * ----------------------------------------------------------------------
@@ -3691,7 +3707,7 @@ static void
 pwet_emit_timing_row(ReturnSetInfo *rsinfo, PgBackendStatus *beentry,
 					 int procnumber, uint32 wait_event_info,
 					 PwetTimingEntry *entry, ArrayType *histogram,
-					 int64 *histogram_data)
+					 int64 *histogram_data, PwetNames *names)
 {
 	Datum		values[10];
 	bool		nulls[10] = {0};
@@ -3700,9 +3716,9 @@ pwet_emit_timing_row(ReturnSetInfo *rsinfo, PgBackendStatus *beentry,
 	int			i;
 
 	event_type = pgstat_get_wait_event_type(wait_event_info);
-	event_name = pgstat_get_wait_event(wait_event_info);
-	if (event_type == NULL || event_name == NULL)
+	if (event_type == NULL)
 		return;
+	event_name = pwet_event_name(wait_event_info, names);
 
 	values[0] = Int32GetDatum(beentry->st_procpid);
 	values[1] = CStringGetTextDatum(GetBackendTypeDesc(beentry->st_backendType));
@@ -3736,6 +3752,7 @@ pg_stat_get_wait_event_timing(PG_FUNCTION_ARGS)
 	ArrayType  *histogram;
 	int64	   *histogram_data;
 	PwetStats  *snapshot;
+	PwetNames	names = {NULL, -1};
 	int			start_idx;
 	int			end_idx;
 	int			procnumber;
@@ -3790,7 +3807,8 @@ pg_stat_get_wait_event_timing(PG_FUNCTION_ARGS)
 						continue;
 					pwet_emit_timing_row(rsinfo, beentry, procnumber,
 										 class_id | (uint32) j,
-										 entry, histogram, histogram_data);
+										 entry, histogram, histogram_data,
+										 &names);
 				}
 			}
 		}
@@ -3811,7 +3829,8 @@ pg_stat_get_wait_event_timing(PG_FUNCTION_ARGS)
 					continue;
 				pwet_emit_timing_row(rsinfo, beentry, procnumber,
 									 PG_WAIT_LWLOCK | hash_entry->tranche_id,
-									 entry, histogram, histogram_data);
+									 entry, histogram, histogram_data,
+									 &names);
 			}
 		}
 	}
@@ -3893,10 +3912,11 @@ typedef struct PwetTraceRowFields
 
 /*
  * Decode a record into the SRF's row shape.  False if nothing should be
- * emitted (a type this build does not know, or a wait event without a name).
+ * emitted (a type this build does not know, or a wait event of no class).
  */
 static bool
-pwet_decode_trace_record(const PwetTraceCopy *rec, PwetTraceRowFields *out)
+pwet_decode_trace_record(const PwetTraceCopy *rec, PwetTraceRowFields *out,
+						 PwetNames *names)
 {
 	const char *marker_name = NULL;
 
@@ -3910,9 +3930,11 @@ pwet_decode_trace_record(const PwetTraceCopy *rec, PwetTraceRowFields *out)
 			if ((uint32) rec->a == 0)
 				return false;
 			out->event_type = pgstat_get_wait_event_type((uint32) rec->a);
-			out->event_name = pgstat_get_wait_event((uint32) rec->a);
+			if (out->event_type == NULL)
+				return false;
+			out->event_name = pwet_event_name((uint32) rec->a, names);
 			out->duration_us = (double) rec->b / 1000.0;
-			return out->event_type != NULL && out->event_name != NULL;
+			return true;
 		case PWET_TRACE_QUERY_START:
 			marker_name = "QueryStart";
 			break;
@@ -3967,13 +3989,13 @@ pwet_decode_trace_record(const PwetTraceCopy *rec, PwetTraceRowFields *out)
 /* Own-session row shape: no owner_pid column (it is always MyProcPid). */
 static void
 pwet_emit_trace_row(ReturnSetInfo *rsinfo, uint64 ring_index,
-					const PwetTraceCopy *rec)
+					const PwetTraceCopy *rec, PwetNames *names)
 {
 	PwetTraceRowFields f;
 	Datum		values[7];
 	bool		nulls[7] = {0};
 
-	if (!pwet_decode_trace_record(rec, &f))
+	if (!pwet_decode_trace_record(rec, &f, names))
 		return;
 
 	values[0] = Int64GetDatum((int64) ring_index);
@@ -3990,13 +4012,14 @@ pwet_emit_trace_row(ReturnSetInfo *rsinfo, uint64 ring_index,
 /* Cross-backend row shape: leads with the pid of the ring's producer. */
 static void
 pwet_emit_trace_row_for_procnumber(ReturnSetInfo *rsinfo, int owner_pid,
-								   uint64 ring_index, const PwetTraceCopy *rec)
+								   uint64 ring_index, const PwetTraceCopy *rec,
+								   PwetNames *names)
 {
 	PwetTraceRowFields f;
 	Datum		values[8];
 	bool		nulls[8] = {0};
 
-	if (!pwet_decode_trace_record(rec, &f))
+	if (!pwet_decode_trace_record(rec, &f, names))
 		return;
 
 	values[0] = Int32GetDatum(owner_pid);
@@ -4020,6 +4043,7 @@ Datum
 pg_get_backend_wait_event_trace(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	PwetNames	names = {NULL, -1};
 	uint64		write_pos;
 	uint64		read_start;
 	uint64		ring_size;
@@ -4043,7 +4067,7 @@ pg_get_backend_wait_event_trace(PG_FUNCTION_ARGS)
 		PwetTraceCopy copy;
 
 		if (pwet_ring_read(pwet_my_ring, i, &copy))
-			pwet_emit_trace_row(rsinfo, i, &copy);
+			pwet_emit_trace_row(rsinfo, i, &copy, &names);
 	}
 
 	PG_RETURN_VOID();
@@ -4075,6 +4099,7 @@ pwet_emit_ring(int procnumber, ReturnSetInfo *rsinfo)
 	uint64	   *valid_indexes;
 	uint64		valid_count = 0;
 	int			owner_pid;
+	PwetNames	names = {NULL, -1};
 
 	valid_records = palloc(sizeof(PwetTraceCopy) * pwet_ring_records());
 	valid_indexes = palloc(sizeof(uint64) * pwet_ring_records());
@@ -4115,7 +4140,8 @@ pwet_emit_ring(int procnumber, ReturnSetInfo *rsinfo)
 
 	for (i = 0; i < valid_count; i++)
 		pwet_emit_trace_row_for_procnumber(rsinfo, owner_pid,
-										   valid_indexes[i], &valid_records[i]);
+										   valid_indexes[i], &valid_records[i],
+										   &names);
 
 	pfree(valid_records);
 	pfree(valid_indexes);
@@ -5537,18 +5563,11 @@ pwet_totals_scan(PwetTotalsScan *scan, bool events, PwetTotalsCtl *ctl,
  * registered: the resolver that takes an id raises an error for an unknown
  * one, so an id missing from that table gets a placeholder name.
  */
-typedef struct PwetCustomName
+struct PwetCustomName
 {
 	uint32		info;
 	const char *name;
-} PwetCustomName;
-
-/* The names one reader call has looked up; ncustom -1: none yet */
-typedef struct PwetNames
-{
-	PwetCustomName *custom;
-	int			ncustom;
-} PwetNames;
+};
 
 static pg_always_inline int
 pwet_collect_custom_names(PwetCustomName **map)
