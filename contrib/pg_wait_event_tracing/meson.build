@@ -69,6 +69,7 @@ tests += {
       't/025_epoch_wrap.pl',
       't/026_dropped_placement.pl',
       't/027_queue_overflow.pl',
+      't/028_totals_reset.pl',
     ],
   },
 }

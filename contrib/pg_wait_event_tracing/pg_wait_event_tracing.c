@@ -129,8 +129,10 @@
  * (one commit per connection), the transactions of autovacuum and background
  * workers, and COMMIT PREPARED / ROLLBACK PREPARED as a commit of the
  * session that runs them.  The views pg_stat_wait_event_totals and
- * pg_stat_wait_event_totals_info show the sum of all ledgers (see "Instance
- * totals" below).
+ * pg_stat_wait_event_totals_info show the sum of all ledgers minus the
+ * baseline of the last pg_stat_reset_wait_event_totals(), which never
+ * modifies a ledger; pg_wait_event_snapshot() gives the same as a jsonb
+ * document for interval reports (see "Instance totals" below).
  *
  * Ledger memory is never returned while the server runs.  A ledger takes
  * 96 + 16 * (number of flat events) + 24 * hash_size bytes, hash_size being
@@ -185,6 +187,8 @@
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/injection_point.h"
+#include "utils/jsonb.h"
+#include "utils/numeric.h"
 #include "utils/pgstat_internal.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
@@ -4726,19 +4730,18 @@ pg_wait_event_tracing_bench_trace(PG_FUNCTION_ARGS)
 
 /*
  * The totals views sum every lifetime ledger (see the header comment), so
- * they include processes that have exited.  They start from zero at every
- * server start, a crash restart included.
+ * they include processes that have exited, and subtract the baseline that
+ * the last pg_stat_reset_wait_event_totals() published.  They start from
+ * zero at every server start, a crash restart included.
  *
  * Event keys: the full wait_event_info code (the class is the top byte), or
  * one of the reserved negative keys of the rows that stand for waits without
  * an event of their own.  No real key is negative.
  *
- * The reader consists of the two SQL functions, with its helpers inlined
- * into them, and has no static variable.  It raises errors only in functions
- * that raised errors before: an error report in a function of its own adds
- * that function's name to the constant data, which GCC places ahead of the
- * names the capture and drain code refers to.  So the reader leaves the code
- * of the capture and drain paths, and its placement, as it was.
+ * The reader consists of the SQL functions of this section, with its helpers
+ * inlined into them, and has no static variable.  Its shared state (the
+ * incarnation, the reset generation and the baseline) is in a small named
+ * DSM segment that the first reader or reset creates.
  */
 #define PWET_KEY_LWLOCK_OVERFLOW (-1)
 #define PWET_KEY_FLAT_OVERFLOW (-2)
@@ -4893,61 +4896,238 @@ pwet_ledger_read(PwetLedger *src, PwetLedger *head, PwetLedgerCell *cells,
 	return ncells;
 }
 
+/*
+ * Sums over all ledgers.  Each ledger counter is at most PG_INT64_MAX, so a
+ * sum over all ledgers can exceed a bigint, while the sum minus the baseline
+ * of the last reset still fits.  Sums are therefore kept as 64 low bits and
+ * a carry count, and only the difference with the baseline has to fit a
+ * bigint.
+ */
+typedef struct PwetWide
+{
+	uint64		lo;
+	uint64		hi;
+} PwetWide;
+
+typedef struct PwetWidePair
+{
+	PwetWide	calls;
+	PwetWide	total_ns;
+} PwetWidePair;
+
 /* The sum of one LWLock tranche over all ledgers; tranche_id is the key */
 typedef struct PwetTrancheTotal
 {
 	uint16		tranche_id;
-	PwetTotal	total;
+	PwetWidePair total;
 } PwetTrancheTotal;
 
+/* A tranche of the result: the sum minus the baseline */
+typedef struct PwetTrancheResult
+{
+	uint16		tranche_id;
+	PwetTotal	total;
+} PwetTrancheResult;
+
+/* The sums of a ledger header: the reserved pairs and the transactions */
+typedef struct PwetTotalsHead
+{
+	PwetWidePair lwlock_overflow;
+	PwetWidePair flat_overflow;
+	PwetWidePair dropped;
+	PwetWide	xact[3];		/* by PWET_XACT_* */
+} PwetTotalsHead;
+
 /*
- * The sum of all ledgers (pwet_totals_scan()).  Sparse: the flat events have
- * one pair each (their number comes from the running binary), and of the
- * LWLock tranches only those that some ledger holds are there, in id order;
- * both only for the totals view (events), not for the info view.  A sum that
- * would not fit a bigint is left as it was and flagged.
+ * The baseline a reset publishes, in the stats DSA area: the sums of the
+ * scan that the reset made.  The header is followed by nflat flat pairs, by
+ * dense index, and by ntranches PwetTrancheTotal in id order.  It is
+ * written once, before it is published, and freed when the next reset
+ * replaces it; readers copy it under pwet_lock.
+ */
+typedef struct PwetBaseline
+{
+	int32		nflat;
+	int32		ntranches;
+	PwetTotalsHead head;
+} PwetBaseline;
+
+#define PWET_BASELINE_FLAT(b) \
+	((PwetWidePair *) ((char *) (b) + sizeof(PwetBaseline)))
+#define PWET_BASELINE_TRANCHES(b) \
+	((PwetTrancheTotal *) ((char *) PWET_BASELINE_FLAT(b) + \
+						   (Size) (b)->nflat * sizeof(PwetWidePair)))
+
+static pg_always_inline Size
+pwet_baseline_size(int nflat, int ntranches)
+{
+	return sizeof(PwetBaseline) + (Size) nflat * sizeof(PwetWidePair) +
+		(Size) ntranches * sizeof(PwetTrancheTotal);
+}
+
+/*
+ * The shared state of the totals, in the named DSM segment
+ * PWET_TOTALS_CTL_NAME, created and initialized (pwet_totals_ctl_init(), at
+ * the end of this file) by the first process that needs it.  The DSM
+ * registry is created anew at every shared memory initialization, so a new
+ * incarnation follows every server start and every crash restart; the
+ * incarnation never changes otherwise.  The other fields are protected by
+ * pwet_lock: a reset changes them in exclusive mode; a reader reads them
+ * together with the ledger pointers, and copies the baseline, in shared
+ * mode.
+ */
+#define PWET_TOTALS_CTL_NAME "pg_wait_event_tracing_totals"
+
+typedef struct PwetTotalsCtl
+{
+	uint64		incarnation;	/* random, written once */
+	uint64		reset_generation;	/* resets so far */
+	TimestampTz reset_scan_start;	/* wall clock around the scan of the */
+	TimestampTz reset_scan_end; /* last reset; 0 before the first reset */
+	dsa_pointer baseline;		/* PwetBaseline, or invalid: all zero */
+#ifdef USE_ASSERT_CHECKING
+	/* Test only: suspend one reader between its scan and its check */
+	pg_atomic_uint32 test_arm;
+	pg_atomic_uint32 test_waiting;
+	pg_atomic_uint32 test_release;
+	pg_atomic_uint32 test_retries;
+#endif
+} PwetTotalsCtl;
+
+static void pwet_totals_ctl_init(void *ptr, void *arg);
+
+/* The shared state of the totals, created on first use.  May throw. */
+static pg_always_inline PwetTotalsCtl *
+pwet_totals_ctl(void)
+{
+	bool		found;
+
+	return (PwetTotalsCtl *) GetNamedDSMSegment(PWET_TOTALS_CTL_NAME,
+												sizeof(PwetTotalsCtl),
+												pwet_totals_ctl_init,
+												&found, NULL);
+}
+
+/*
+ * A monotonic clock that every process of the server reads alike, in
+ * nanoseconds, to order the scans of two snapshots and measure the time
+ * between them.  instr_time is not used: its source can be changed per
+ * session (timing_clock_source).  The wall clock is informational only.
+ */
+static pg_always_inline int64
+pwet_mono_ns(void)
+{
+#ifndef WIN32
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64) ts.tv_sec * NS_PER_S + (int64) ts.tv_nsec;
+#else
+	LARGE_INTEGER qpc;
+	LARGE_INTEGER freq;
+
+	QueryPerformanceCounter(&qpc);
+	QueryPerformanceFrequency(&freq);
+	return (qpc.QuadPart / freq.QuadPart) * NS_PER_S +
+		((qpc.QuadPart % freq.QuadPart) * NS_PER_S) / freq.QuadPart;
+#endif
+}
+
+/*
+ * The sum of all ledgers minus the baseline (pwet_totals_scan()).  Sparse:
+ * the flat events have one pair each (their number comes from the running
+ * binary), and of the LWLock tranches only those that some ledger holds are
+ * there, in id order; both only for the readers that need the events, not
+ * for the info view.
  */
 typedef struct PwetTotalsScan
 {
+	/* what was read */
 	int			ledgers;		/* ProcNumbers that have a ledger */
-	int64		invalid_ledgers;	/* of those, the invalid ones */
-	PwetTotal  *flat;			/* pwet_nflat pairs, by dense index */
-	PwetTrancheTotal *tranches;
+	int			invalid_ledgers;	/* of those, the invalid ones */
+	PwetWidePair *flat;			/* pwet_nflat sums, by dense index */
+	PwetTrancheTotal *tranches; /* in id order */
 	int			ntranches;
+	PwetTotalsHead head;
+	uint64		generation;		/* of the baseline subtracted */
+	TimestampTz reset_scan_start;
+	TimestampTz reset_scan_end;
+	TimestampTz scan_start;		/* wall clock around the scan */
+	TimestampTz scan_end;
+	int64		mono_start;		/* pwet_mono_ns() around the scan */
+	int64		mono_end;
+
+	/* the result: the sums minus the baseline */
+	PwetTotal  *flat_result;	/* pwet_nflat pairs */
+	PwetTrancheResult *tranche_result;	/* the tranches with calls */
+	int			ntranche_result;
 	PwetTotal	lwlock_overflow;
 	PwetTotal	flat_overflow;
 	PwetTotal	dropped;
-	uint64		xact[3];		/* by PWET_XACT_* */
-	bool		refused;		/* a sum of the totals view is not a bigint */
-	int64		refused_key;	/* the event key of the first such sum */
-	bool		lwlock_overflow_overflow;
-	bool		flat_overflow_overflow;
-	bool		dropped_overflow;
-	bool		xact_overflow[3];
+	uint64		xact[3];
+	bool		lwlock_overflow_ok;
+	bool		flat_overflow_ok;
+	bool		dropped_ok;
+	bool		xact_ok[3];
+	bool		negative;		/* a sum below the baseline: a bug */
+	bool		refused;		/* an event or reserved pair is not a bigint */
+	int64		refused_key;	/* the event key of the first such pair */
 } PwetTotalsScan;
 
-/* Add b to a; false, with a unchanged, if a sum would exceed a bigint. */
-static pg_always_inline bool
-pwet_total_sum(PwetTotal *a, const PwetTotal *b)
+static pg_always_inline void
+pwet_wide_add(PwetWide *a, uint64 v)
 {
-	if (b->calls > (uint64) PG_INT64_MAX - a->calls ||
-		b->total_ns > (uint64) PG_INT64_MAX - a->total_ns)
+	a->lo += v;
+	if (a->lo < v)
+		a->hi++;
+}
+
+static pg_always_inline void
+pwet_wide_pair_add(PwetWidePair *a, const PwetTotal *b)
+{
+	pwet_wide_add(&a->calls, b->calls);
+	pwet_wide_add(&a->total_ns, b->total_ns);
+}
+
+/*
+ * *out = a - b if that is a bigint; false otherwise, and *negative set if it
+ * is below zero.
+ */
+static pg_always_inline bool
+pwet_wide_sub(const PwetWide *a, const PwetWide *b, uint64 *out,
+			  bool *negative)
+{
+	uint64		borrow = a->lo < b->lo ? 1 : 0;
+
+	if (a->hi < b->hi || a->hi - b->hi < borrow)
+	{
+		*negative = true;
 		return false;
-	a->calls += b->calls;
-	a->total_ns += b->total_ns;
+	}
+	if (a->hi - b->hi - borrow != 0 || a->lo - b->lo > (uint64) PG_INT64_MAX)
+		return false;
+	*out = a->lo - b->lo;
 	return true;
 }
 
+/* *out = a - b for a pair; false if either is not a bigint */
 static pg_always_inline bool
-pwet_count_sum(uint64 *a, uint64 b)
+pwet_pair_result(PwetTotalsScan *scan, const PwetWidePair *a,
+				 const PwetWidePair *b, PwetTotal *out)
 {
-	if (b > (uint64) PG_INT64_MAX - *a)
-		return false;
-	*a += b;
-	return true;
+	bool		calls_ok;
+	bool		ns_ok;
+
+	out->calls = 0;
+	out->total_ns = 0;
+	calls_ok = pwet_wide_sub(&a->calls, &b->calls, &out->calls,
+							 &scan->negative);
+	ns_ok = pwet_wide_sub(&a->total_ns, &b->total_ns, &out->total_ns,
+						  &scan->negative);
+	return calls_ok && ns_ok;
 }
 
-/* A sum of the totals view did not fit a bigint; remember the first key */
+/* A pair of the result is not a bigint; remember the first key */
 static pg_always_inline void
 pwet_totals_refuse(PwetTotalsScan *scan, int64 key)
 {
@@ -5006,32 +5186,46 @@ pwet_sort_tranche_totals(PwetTrancheTotal *totals, int n)
 	pfree(dst);
 }
 
+#ifdef USE_ASSERT_CHECKING
 /*
- * Sum every ledger into *scan, in the caller's memory context: with events
- * (the totals view) the flat events and the tranches too, without (the info
- * view) only the header of each ledger.  The calling session first accounts
- * what it has buffered and its pending transaction ends, so it sees its own
- * waits.
- *
- * Cost.  Finding the ledgers walks the control table once under the shared
- * lock, PWET_NUM_SLOTS pointer loads.  Each ledger is then read without a
- * lock (pwet_ledger_read()).  Without events that is its header, 96 bytes.
- * With events it is the header and the pwet_nflat flat pairs, which are
- * summed, and the dictionary up to the last cell in use (none if no cell is
- * in use): hash_size cell tests at most, in place, a copy and a hash probe
- * per cell in use; then the distinct tranches seen are sorted.  Nothing
- * depends on the range of tranche ids: no array or loop is indexed by
- * tranche id.
- *
- * An invalid ledger is counted, and its values are still summed so that the
- * info view can show them.  Without any ledger the stats DSA area is not
- * attached, so a reader does not create it.
+ * Test only: if armed, the next reader that gets here waits, holding no
+ * lock and interruptibly, until it is released, so that a test can publish
+ * a reset while a scan is in flight.  Not inlined: it uses PG_TRY().
+ */
+static void
+pwet_test_totals_pause(PwetTotalsCtl *ctl)
+{
+	uint32		expected = 1;
+
+	if (!pg_atomic_compare_exchange_u32(&ctl->test_arm, &expected, 0))
+		return;
+	pg_atomic_write_u32(&ctl->test_waiting, 1);
+	PG_TRY();
+	{
+		while (pg_atomic_read_u32(&ctl->test_release) == 0)
+		{
+			CHECK_FOR_INTERRUPTS();
+			pg_usleep(1000);
+		}
+	}
+	PG_FINALLY();
+	{
+		pg_atomic_write_u32(&ctl->test_waiting, 0);
+	}
+	PG_END_TRY();
+}
+#endif
+
+/*
+ * Read every ledger into the sums of *scan, in the caller's memory context:
+ * with events the flat events and the tranches too, without (the info view)
+ * only the header of each ledger.  Called only if a ledger exists: it
+ * attaches the stats DSA area.
  */
 static pg_always_inline void
-pwet_totals_scan(PwetTotalsScan *scan, bool events)
+pwet_totals_read_ledgers(PwetTotalsScan *scan, dsa_pointer *ptrs, int nptrs,
+						 bool events)
 {
-	dsa_pointer *ptrs;
-	int			nptrs = 0;
 	PwetLedger *head;
 	PwetLedgerCell *cells = NULL;
 	HASHCTL		ctl;
@@ -5040,34 +5234,6 @@ pwet_totals_scan(PwetTotalsScan *scan, bool events)
 	PwetTrancheTotal *t;
 	int			i;
 
-	memset(scan, 0, sizeof(*scan));
-	if (events)
-		scan->flat = palloc0_array(PwetTotal, Max(pwet_nflat, 1));
-
-	pwet_sync_self();
-	pwet_ledger_flush_xacts();
-
-	/*
-	 * The ledgers that exist.  A ledger pointer is set once, under the lock,
-	 * and never changes or goes away, so one pass under the shared lock finds
-	 * them, and the lock makes the header its publisher initialized visible.
-	 * The ledgers are read after the lock is released: pwet_ledger_read()
-	 * must be called with no LWLock held.
-	 */
-	ptrs = palloc_array(dsa_pointer, PWET_NUM_SLOTS);
-	LWLockAcquire(pwet_lock, LW_SHARED);
-	for (i = 0; i < PWET_NUM_SLOTS; i++)
-	{
-		if (DsaPointerIsValid(pwet_ctl[i].ledger_ptr))
-			ptrs[nptrs++] = pwet_ctl[i].ledger_ptr;
-	}
-	LWLockRelease(pwet_lock);
-
-	if (nptrs == 0)
-	{
-		pfree(ptrs);
-		return;
-	}
 	if (!pwet_ensure_stats_dsa())
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -5090,7 +5256,6 @@ pwet_totals_scan(PwetTotalsScan *scan, bool events)
 	for (i = 0; i < nptrs; i++)
 	{
 		int			ncells;
-		uint64		x[3];
 		int			j;
 
 		CHECK_FOR_INTERRUPTS();
@@ -5109,9 +5274,8 @@ pwet_totals_scan(PwetTotalsScan *scan, bool events)
 
 			for (j = 0; j < pwet_nflat; j++)
 			{
-				if (flat[j].calls != 0 &&
-					!pwet_total_sum(&scan->flat[j], &flat[j]))
-					pwet_totals_refuse(scan, (int64) pwet_flat_info(j));
+				if (flat[j].calls != 0)
+					pwet_wide_pair_add(&scan->flat[j], &flat[j]);
 			}
 
 			for (j = 0; j < ncells; j++)
@@ -5129,38 +5293,18 @@ pwet_totals_scan(PwetTotalsScan *scan, bool events)
 				t = hash_search(htab, &id, HASH_ENTER, &found);
 				if (!found)
 					memset(&t->total, 0, sizeof(t->total));
-				if (!pwet_total_sum(&t->total, &cells[j].total))
-					pwet_totals_refuse(scan, (int64) (PG_WAIT_LWLOCK | id));
+				pwet_wide_pair_add(&t->total, &cells[j].total);
 			}
 		}
 
-		if (!pwet_total_sum(&scan->lwlock_overflow, &head->lwlock_overflow))
-		{
-			scan->lwlock_overflow_overflow = true;
-			pwet_totals_refuse(scan, PWET_KEY_LWLOCK_OVERFLOW);
-		}
-		if (!pwet_total_sum(&scan->flat_overflow, &head->flat_overflow))
-		{
-			scan->flat_overflow_overflow = true;
-			pwet_totals_refuse(scan, PWET_KEY_FLAT_OVERFLOW);
-		}
-		if (!pwet_total_sum(&scan->dropped, &head->dropped))
-		{
-			scan->dropped_overflow = true;
-			pwet_totals_refuse(scan, PWET_KEY_DROPPED);
-		}
-
-		x[PWET_XACT_COMMIT] = head->xact_commit;
-		x[PWET_XACT_ABORT] = head->xact_abort;
-		x[PWET_XACT_PREPARE] = head->xact_prepare;
-		for (j = 0; j < 3; j++)
-		{
-			if (!pwet_count_sum(&scan->xact[j], x[j]))
-				scan->xact_overflow[j] = true;
-		}
+		pwet_wide_pair_add(&scan->head.lwlock_overflow, &head->lwlock_overflow);
+		pwet_wide_pair_add(&scan->head.flat_overflow, &head->flat_overflow);
+		pwet_wide_pair_add(&scan->head.dropped, &head->dropped);
+		pwet_wide_add(&scan->head.xact[PWET_XACT_COMMIT], head->xact_commit);
+		pwet_wide_add(&scan->head.xact[PWET_XACT_ABORT], head->xact_abort);
+		pwet_wide_add(&scan->head.xact[PWET_XACT_PREPARE], head->xact_prepare);
 	}
 	pfree(head);
-	pfree(ptrs);
 	if (!events)
 		return;
 	pfree(cells);
@@ -5175,6 +5319,207 @@ pwet_totals_scan(PwetTotalsScan *scan, bool events)
 	Assert(i == scan->ntranches);
 	hash_destroy(htab);
 	pwet_sort_tranche_totals(scan->tranches, scan->ntranches);
+}
+
+/*
+ * Subtract the baseline (NULL: none, all zero) from the sums of *scan into
+ * its result fields; with events also the flat pairs and the tranches.
+ */
+static pg_always_inline void
+pwet_totals_subtract(PwetTotalsScan *scan, const PwetBaseline *base,
+					 bool events)
+{
+	PwetTotalsHead zero_head;
+	const PwetTotalsHead *bh;
+
+	memset(&zero_head, 0, sizeof(zero_head));
+	bh = base != NULL ? &base->head : &zero_head;
+
+	scan->lwlock_overflow_ok =
+		pwet_pair_result(scan, &scan->head.lwlock_overflow,
+						 &bh->lwlock_overflow, &scan->lwlock_overflow);
+	scan->flat_overflow_ok =
+		pwet_pair_result(scan, &scan->head.flat_overflow,
+						 &bh->flat_overflow, &scan->flat_overflow);
+	scan->dropped_ok =
+		pwet_pair_result(scan, &scan->head.dropped, &bh->dropped,
+						 &scan->dropped);
+	for (int j = 0; j < 3; j++)
+		scan->xact_ok[j] = pwet_wide_sub(&scan->head.xact[j], &bh->xact[j],
+										 &scan->xact[j], &scan->negative);
+	if (!scan->xact_ok[0] || !scan->xact_ok[1] || !scan->xact_ok[2])
+		memset(scan->xact, 0, sizeof(scan->xact));
+
+	if (!events)
+		return;
+
+	{
+		PwetWidePair zero;
+		const PwetWidePair *bflat = base != NULL ? PWET_BASELINE_FLAT(base) : NULL;
+		const PwetTrancheTotal *btr = base != NULL ? PWET_BASELINE_TRANCHES(base) : NULL;
+		int			nbtr = base != NULL ? base->ntranches : 0;
+		int			b = 0;
+
+		memset(&zero, 0, sizeof(zero));
+		scan->flat_result = palloc0_array(PwetTotal, Max(pwet_nflat, 1));
+		for (int j = 0; j < pwet_nflat; j++)
+		{
+			if (!pwet_pair_result(scan, &scan->flat[j],
+								  bflat != NULL ? &bflat[j] : &zero,
+								  &scan->flat_result[j]))
+				pwet_totals_refuse(scan, (int64) pwet_flat_info(j));
+		}
+
+		/* both in id order; a baseline tranche missing from the sums is lost */
+		scan->tranche_result = palloc_array(PwetTrancheResult,
+											Max(scan->ntranches, 1));
+		scan->ntranche_result = 0;
+		for (int j = 0; j < scan->ntranches; j++)
+		{
+			const PwetTrancheTotal *t = &scan->tranches[j];
+			const PwetWidePair *bp = &zero;
+			PwetTrancheResult *r = &scan->tranche_result[scan->ntranche_result];
+
+			while (b < nbtr && btr[b].tranche_id < t->tranche_id)
+			{
+				scan->negative = true;
+				b++;
+			}
+			if (b < nbtr && btr[b].tranche_id == t->tranche_id)
+				bp = &btr[b++].total;
+			r->tranche_id = t->tranche_id;
+			if (!pwet_pair_result(scan, &t->total, bp, &r->total))
+				pwet_totals_refuse(scan, (int64) (PG_WAIT_LWLOCK | t->tranche_id));
+			if (r->total.calls != 0)
+				scan->ntranche_result++;
+		}
+		if (b < nbtr)
+			scan->negative = true;
+	}
+
+	if (!scan->lwlock_overflow_ok)
+		pwet_totals_refuse(scan, PWET_KEY_LWLOCK_OVERFLOW);
+	if (!scan->flat_overflow_ok)
+		pwet_totals_refuse(scan, PWET_KEY_FLAT_OVERFLOW);
+	if (!scan->dropped_ok)
+		pwet_totals_refuse(scan, PWET_KEY_DROPPED);
+}
+
+/*
+ * Read the totals into *scan, in the caller's memory context: the sums of
+ * every ledger (pwet_totals_read_ledgers()) and, if subtract, the result:
+ * the sums minus the baseline of the last reset.  ctl is the shared state
+ * of the totals (pwet_totals_ctl()).  The calling session first accounts
+ * what it has buffered and its pending transaction ends, so it sees its own
+ * waits.
+ *
+ * The ledger pointers, the reset generation and the baseline pointer are
+ * read together under pwet_lock in shared mode, so every ledger that the
+ * baseline covers is among the ledgers read (a ledger is never freed).
+ * The ledgers are then read without the lock, which is the long part, and
+ * the baseline is copied under the lock again if the generation did not
+ * move; if a reset published a new baseline meanwhile, the whole read
+ * starts over.  The scan takes as long as it takes; a reset waits for no
+ * reader and no reader waits for a reset.  Every ledger counter only grows,
+ * and the baseline was published before the scan started, so a result below
+ * zero is a bug (scan->negative).
+ *
+ * Cost.  Finding the ledgers walks the control table once under the shared
+ * lock, PWET_NUM_SLOTS pointer loads.  Each ledger is then read without a
+ * lock (pwet_ledger_read()).  Without events that is its header, 96 bytes.
+ * With events it is the header and the pwet_nflat flat pairs, which are
+ * summed, and the dictionary up to the last cell in use: hash_size cell
+ * tests at most, in place, a copy and a hash probe per cell in use; then
+ * the distinct tranches seen are sorted.  The baseline is copied once: its
+ * header without events, its pwet_nflat flat pairs and its tranches with
+ * events.  Nothing depends on the range of tranche ids.
+ *
+ * An invalid ledger is counted, and its values are still summed so that the
+ * info view can show them.  Without any ledger the stats DSA area is not
+ * attached, so a reader does not create it.
+ */
+static pg_always_inline void
+pwet_totals_scan(PwetTotalsScan *scan, bool events, PwetTotalsCtl *ctl,
+				 bool subtract)
+{
+	dsa_pointer *ptrs;
+	PwetBaseline *base = NULL;
+
+	pwet_sync_self();
+	pwet_ledger_flush_xacts();
+
+	ptrs = palloc_array(dsa_pointer, PWET_NUM_SLOTS);
+	for (;;)
+	{
+		dsa_pointer base_ptr = InvalidDsaPointer;
+		int			nptrs = 0;
+		bool		same;
+
+		memset(scan, 0, sizeof(*scan));
+		if (events)
+			scan->flat = palloc0_array(PwetWidePair, Max(pwet_nflat, 1));
+
+		LWLockAcquire(pwet_lock, LW_SHARED);
+		for (int i = 0; i < PWET_NUM_SLOTS; i++)
+		{
+			if (DsaPointerIsValid(pwet_ctl[i].ledger_ptr))
+				ptrs[nptrs++] = pwet_ctl[i].ledger_ptr;
+		}
+		scan->generation = ctl->reset_generation;
+		scan->reset_scan_start = ctl->reset_scan_start;
+		scan->reset_scan_end = ctl->reset_scan_end;
+		base_ptr = ctl->baseline;
+		LWLockRelease(pwet_lock);
+
+		scan->scan_start = GetCurrentTimestamp();
+		scan->mono_start = pwet_mono_ns();
+		if (nptrs > 0)
+			pwet_totals_read_ledgers(scan, ptrs, nptrs, events);
+		scan->mono_end = pwet_mono_ns();
+		scan->scan_end = GetCurrentTimestamp();
+#ifdef USE_ASSERT_CHECKING
+		pwet_test_totals_pause(ctl);
+#endif
+
+		/* a baseline exists only once a ledger does, and ledgers stay */
+		Assert(!DsaPointerIsValid(base_ptr) || nptrs > 0);
+		if (!subtract || !DsaPointerIsValid(base_ptr))
+			break;
+
+		/* copy the baseline if it is still the one of this generation */
+		LWLockAcquire(pwet_lock, LW_SHARED);
+		same = ctl->reset_generation == scan->generation;
+		if (same)
+		{
+			PwetBaseline *src = dsa_get_address(pwet_stats_dsa, base_ptr);
+			Size		len = events ?
+				pwet_baseline_size(src->nflat, src->ntranches) :
+				sizeof(PwetBaseline);
+
+			base = palloc(len);
+			memcpy(base, src, len);
+		}
+		LWLockRelease(pwet_lock);
+		if (same)
+			break;
+
+#ifdef USE_ASSERT_CHECKING
+		pg_atomic_fetch_add_u32(&ctl->test_retries, 1);
+#endif
+		if (events)
+		{
+			pfree(scan->flat);
+			if (scan->tranches != NULL)
+				pfree(scan->tranches);
+		}
+		CHECK_FOR_INTERRUPTS();
+	}
+	pfree(ptrs);
+
+	if (base != NULL && events && base->nflat != pwet_nflat)
+		elog(ERROR, "the wait event totals baseline has an unexpected layout");
+	if (subtract)
+		pwet_totals_subtract(scan, base, events);
 }
 
 /*
@@ -5197,6 +5542,13 @@ typedef struct PwetCustomName
 	uint32		info;
 	const char *name;
 } PwetCustomName;
+
+/* The names one reader call has looked up; ncustom -1: none yet */
+typedef struct PwetNames
+{
+	PwetCustomName *custom;
+	int			ncustom;
+} PwetNames;
 
 static pg_always_inline int
 pwet_collect_custom_names(PwetCustomName **map)
@@ -5230,6 +5582,43 @@ pwet_collect_custom_names(PwetCustomName **map)
 	return n;
 }
 
+/*
+ * The name of a wait event with captured waits; never NULL.  An unknown id
+ * gets the placeholder unknown_<id>.
+ */
+static pg_always_inline const char *
+pwet_event_name(uint32 info, PwetNames *names)
+{
+	uint32		class_id = info & PWET_WAIT_EVENT_CLASS_MASK;
+	const char *name = NULL;
+
+	/*
+	 * The unnamed built-in Extension event is not in the table of custom
+	 * names; core names it "Extension".
+	 */
+	if (info == PG_WAIT_EXTENSION)
+		return "Extension";
+	if (class_id == PG_WAIT_EXTENSION || class_id == PG_WAIT_INJECTIONPOINT)
+	{
+		if (names->ncustom < 0)
+			names->ncustom = pwet_collect_custom_names(&names->custom);
+		for (int k = 0; k < names->ncustom; k++)
+		{
+			if (names->custom[k].info == info)
+			{
+				name = names->custom[k].name;
+				break;
+			}
+		}
+	}
+	else
+		name = pgstat_get_wait_event(info);
+
+	if (name == NULL)
+		name = psprintf("unknown_%u", info & PWET_WAIT_EVENT_ID_MASK);
+	return name;
+}
+
 static pg_always_inline void
 pwet_totals_put_row(ReturnSetInfo *rsinfo, const char *type, const char *name,
 					int64 key, const PwetTotal *t)
@@ -5250,6 +5639,38 @@ pwet_totals_put_row(ReturnSetInfo *rsinfo, const char *type, const char *name,
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 }
 
+/*
+ * The errors that the totals view, the snapshot and the reset share: an
+ * invalid ledger, and a sum below the baseline.
+ */
+static pg_always_inline void
+pwet_totals_check(const PwetTotalsScan *scan)
+{
+	if (scan->invalid_ledgers > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("wait event totals are invalid: %d lifetime ledger(s) exceeded the bigint range",
+						scan->invalid_ledgers),
+				 errhint("See pg_stat_wait_event_totals_info; the totals are valid again only after a server restart.")));
+	if (scan->negative)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("wait event totals went below the reset baseline"),
+				 errdetail("This is a bug: lifetime ledgers never decrease.")));
+}
+
+/* The totals view's error for a pair that is not a bigint */
+static pg_always_inline void
+pwet_totals_check_refused(const PwetTotalsScan *scan)
+{
+	if (scan->refused)
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("wait event totals exceed the bigint range"),
+				 errdetail("The first sum found out of range is that of event key %lld.",
+						   (long long) scan->refused_key)));
+}
+
 PG_FUNCTION_INFO_V1(pg_stat_get_wait_event_totals);
 
 /*
@@ -5257,95 +5678,53 @@ PG_FUNCTION_INFO_V1(pg_stat_get_wait_event_totals);
  *		OUT event_key bigint, OUT calls bigint, OUT total_time_ms float8,
  *		OUT avg_time_us float8)
  *
- * One row per wait event with at least one captured wait since the server
- * started, summed over every process that ever captured, then the three rows
- * with reserved keys, which are always there: -1 the LWLock tranches that
- * did not fit a ledger's dictionary, -2 the events outside the flat table,
- * -3 the waits core dropped because a process's buffer was full (count and
- * time, no event).  Raises an error if a ledger is invalid or a sum does not
- * fit a bigint; the info view still shows the diagnostics then.
+ * One row per wait event with at least one captured wait since the last
+ * reset (or the server start), summed over every process that ever
+ * captured, then the three rows with reserved keys, which are always there:
+ * -1 the LWLock tranches that did not fit a ledger's dictionary, -2 the
+ * events outside the flat table, -3 the waits core dropped because a
+ * process's buffer was full (count and time, no event).  Raises an error if
+ * a ledger is invalid or a value does not fit a bigint; the info view still
+ * shows the diagnostics then.
  */
 Datum
 pg_stat_get_wait_event_totals(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	PwetTotalsScan scan;
-	PwetCustomName *custom = NULL;
-	int			ncustom = -1;
-	int			i;
+	PwetNames	names = {NULL, -1};
+	PwetTotal  *t;
+	uint32		info;
 
 	InitMaterializedSRF(fcinfo, 0);
 
-	pwet_totals_scan(&scan, true);
+	pwet_totals_scan(&scan, true, pwet_totals_ctl(), true);
+	pwet_totals_check(&scan);
+	pwet_totals_check_refused(&scan);
 
-	if (scan.invalid_ledgers > 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("wait event totals are invalid: %lld lifetime ledger(s) exceeded the bigint range",
-						(long long) scan.invalid_ledgers),
-				 errhint("See pg_stat_wait_event_totals_info; the totals are valid again only after a server restart.")));
-	if (scan.refused)
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("wait event totals exceed the bigint range"),
-				 errdetail("The first sum found out of range is that of event key %lld.",
-						   (long long) scan.refused_key)));
-
-	for (i = 0; i < (int) PWET_NUM_DENSE_CLASSES; i++)
+	/* flat events by dense index, which follows the code; then tranches */
+	for (int c = 0; c < (int) PWET_NUM_DENSE_CLASSES; c++)
 	{
-		uint32		class_id = pwet_dense_classes[i].class_id;
+		uint32		class_id = pwet_dense_classes[c].class_id;
 		int			base = pwet_class_base[class_id >> 24];
-		int			nevents = pwet_class_n[class_id >> 24];
 
-		for (int j = 0; j < nevents; j++)
+		for (int j = 0; j < pwet_class_n[class_id >> 24]; j++)
 		{
-			PwetTotal  *t = &scan.flat[base + j];
-			uint32		info = class_id | (uint32) j;
-			const char *name = NULL;
-
+			t = &scan.flat_result[base + j];
+			info = class_id | (uint32) j;
 			if (t->calls == 0)
 				continue;
-
-			/*
-			 * The unnamed built-in Extension event is not in the table of
-			 * custom names; core names it "Extension".
-			 */
-			if (info == PG_WAIT_EXTENSION)
-				name = "Extension";
-			else if (class_id == PG_WAIT_EXTENSION ||
-					 class_id == PG_WAIT_INJECTIONPOINT)
-			{
-				if (ncustom < 0)
-					ncustom = pwet_collect_custom_names(&custom);
-				for (int k = 0; k < ncustom; k++)
-				{
-					if (custom[k].info == info)
-					{
-						name = custom[k].name;
-						break;
-					}
-				}
-			}
-			else
-				name = pgstat_get_wait_event(info);
-
-			if (name == NULL)
-				name = psprintf("unknown_%u", (uint32) j);
-
 			pwet_totals_put_row(rsinfo, pgstat_get_wait_event_type(info),
-								name, (int64) info, t);
+								pwet_event_name(info, &names), (int64) info,
+								t);
 		}
 	}
 
-	for (i = 0; i < scan.ntranches; i++)
+	for (int i = 0; i < scan.ntranche_result; i++)
 	{
-		uint32		info = PG_WAIT_LWLOCK | scan.tranches[i].tranche_id;
-		const char *name = pgstat_get_wait_event(info);
-
-		if (name == NULL)
-			name = psprintf("unknown_%u", (uint32) scan.tranches[i].tranche_id);
-		pwet_totals_put_row(rsinfo, "LWLock", name, (int64) info,
-							&scan.tranches[i].total);
+		info = PG_WAIT_LWLOCK | scan.tranche_result[i].tranche_id;
+		pwet_totals_put_row(rsinfo, "LWLock", pwet_event_name(info, &names),
+							(int64) info, &scan.tranche_result[i].total);
 	}
 
 	pwet_totals_put_row(rsinfo, "LWLock", "(overflow)",
@@ -5361,29 +5740,34 @@ pg_stat_get_wait_event_totals(PG_FUNCTION_ARGS)
 PG_FUNCTION_INFO_V1(pg_stat_get_wait_event_totals_info);
 
 /*
- * pg_stat_get_wait_event_totals_info(OUT lwlock_overflow_calls bigint, ...)
+ * pg_stat_get_wait_event_totals_info(OUT incarnation text, ...)
  *
- * One row of bookkeeping: the pairs of the three reserved rows, the number
- * of invalid ledgers, the number of ProcNumbers (ledger_slots) and how many
- * of them have a ledger, the processes that capture now (advisory: read
- * without a lock, own process included), and the transactions that ended
- * while capturing.  It never raises an error for invalid accounting, so the
- * diagnostics stay readable; a column whose sum does not fit a bigint is
- * NULL.
+ * One row of bookkeeping: the incarnation (random, new at every shared
+ * memory initialization, so a change means that the totals restarted from
+ * zero), the pairs of the reserved rows, the number of invalid ledgers, the
+ * number of ProcNumbers (ledger_slots), the processes that capture now
+ * (advisory: read without a lock, own process included), the reset
+ * generation and the wall-clock times of the last reset's scan, the
+ * transactions that ended while capturing, and how many ProcNumbers have a
+ * ledger.  It never raises an error for invalid accounting, so the
+ * diagnostics stay readable; a column whose value does not fit a bigint, or
+ * came out below the baseline, is NULL.
  */
 Datum
 pg_stat_get_wait_event_totals_info(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	PwetTotalsCtl *ctl;
 	PwetTotalsScan scan;
-	Datum		values[13];
-	bool		nulls[13] = {0};
+	Datum		values[17];
+	bool		nulls[17] = {0};
 	int			capturing = 0;
 	int			i;
 
 	InitMaterializedSRF(fcinfo, 0);
 
-	pwet_totals_scan(&scan, false);
+	ctl = pwet_totals_ctl();
+	pwet_totals_scan(&scan, false, ctl, true);
 
 	for (i = 0; i < PWET_NUM_SLOTS; i++)
 	{
@@ -5404,43 +5788,275 @@ pg_stat_get_wait_event_totals_info(PG_FUNCTION_ARGS)
 			capturing++;
 	}
 
-	if (scan.lwlock_overflow_overflow)
-		nulls[0] = nulls[1] = true;
+	values[0] = CStringGetTextDatum(psprintf("%016" PRIx64, ctl->incarnation));
+	if (!scan.lwlock_overflow_ok || scan.negative)
+		nulls[1] = nulls[2] = true;
 	else
 	{
-		values[0] = Int64GetDatum((int64) scan.lwlock_overflow.calls);
-		values[1] = Float8GetDatum((double) scan.lwlock_overflow.total_ns /
+		values[1] = Int64GetDatum((int64) scan.lwlock_overflow.calls);
+		values[2] = Float8GetDatum((double) scan.lwlock_overflow.total_ns /
 								   1000000.0);
 	}
-	if (scan.flat_overflow_overflow)
-		nulls[2] = nulls[3] = true;
+	if (!scan.flat_overflow_ok || scan.negative)
+		nulls[3] = nulls[4] = true;
 	else
 	{
-		values[2] = Int64GetDatum((int64) scan.flat_overflow.calls);
-		values[3] = Float8GetDatum((double) scan.flat_overflow.total_ns /
+		values[3] = Int64GetDatum((int64) scan.flat_overflow.calls);
+		values[4] = Float8GetDatum((double) scan.flat_overflow.total_ns /
 								   1000000.0);
 	}
-	if (scan.dropped_overflow)
-		nulls[4] = nulls[5] = true;
+	values[5] = Int32GetDatum(scan.invalid_ledgers);
+	values[6] = Int32GetDatum(PWET_NUM_SLOTS);
+	values[7] = Int32GetDatum(capturing);
+	values[8] = Int64GetDatum((int64) scan.generation);
+	if (scan.reset_scan_end == 0)
+		nulls[9] = nulls[10] = true;
 	else
 	{
-		values[4] = Int64GetDatum((int64) scan.dropped.calls);
-		values[5] = Float8GetDatum((double) scan.dropped.total_ns / 1000000.0);
+		values[9] = TimestampTzGetDatum(scan.reset_scan_end);
+		values[10] = TimestampTzGetDatum(scan.reset_scan_start);
 	}
-	values[6] = Int64GetDatum(scan.invalid_ledgers);
-	values[7] = Int32GetDatum(PWET_NUM_SLOTS);
-	values[8] = Int32GetDatum(scan.ledgers);
-	values[9] = Int32GetDatum(capturing);
 	for (i = 0; i < 3; i++)
 	{
-		if (scan.xact_overflow[i])
-			nulls[10 + i] = true;
+		if (!scan.xact_ok[i] || scan.negative)
+			nulls[11 + i] = true;
 		else
-			values[10 + i] = Int64GetDatum((int64) scan.xact[i]);
+			values[11 + i] = Int64GetDatum((int64) scan.xact[i]);
 	}
+	if (!scan.dropped_ok || scan.negative)
+		nulls[14] = nulls[15] = true;
+	else
+	{
+		values[14] = Int64GetDatum((int64) scan.dropped.calls);
+		values[15] = Float8GetDatum((double) scan.dropped.total_ns / 1000000.0);
+	}
+	values[16] = Int32GetDatum(scan.ledgers);
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 
 	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(pg_stat_reset_wait_event_totals);
+
+/*
+ * pg_stat_reset_wait_event_totals()
+ *
+ * Superuser only.  The ledgers are never modified.  A reset reads every
+ * ledger without a lock, like a reader, and publishes the sums as the new
+ * baseline, together with the wall-clock times of its scan, and advances
+ * the reset generation, under pwet_lock in exclusive mode, if no other
+ * reset published meanwhile (otherwise it reads again).  It is therefore a
+ * scan-based cut, not an instantaneous global one: a wait that a process
+ * had not delivered to its ledger when the scan read that ledger is counted
+ * after the reset.  The previous baseline is freed.  A reset with no ledger
+ * publishes no baseline and creates no DSA area.  Refuses to run while a
+ * ledger is invalid.
+ */
+Datum
+pg_stat_reset_wait_event_totals(PG_FUNCTION_ARGS)
+{
+	PwetTotalsCtl *ctl;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("permission denied to reset wait event totals"),
+				 errdetail("Only roles with the %s attribute may reset wait event totals.",
+						   "SUPERUSER")));
+
+	ctl = pwet_totals_ctl();
+	for (;;)
+	{
+		PwetTotalsScan scan;
+		dsa_pointer new_ptr = InvalidDsaPointer;
+		dsa_pointer old_ptr = InvalidDsaPointer;
+		bool		published = false;
+
+		pwet_totals_scan(&scan, true, ctl, false);
+		pwet_totals_check(&scan);
+
+		if (scan.ledgers > 0)
+		{
+			PwetBaseline *b;
+
+			new_ptr = dsa_allocate(pwet_stats_dsa,
+								   pwet_baseline_size(pwet_nflat,
+													  scan.ntranches));
+			b = dsa_get_address(pwet_stats_dsa, new_ptr);
+			b->nflat = pwet_nflat;
+			b->ntranches = scan.ntranches;
+			b->head = scan.head;
+			memcpy(PWET_BASELINE_FLAT(b), scan.flat,
+				   (Size) pwet_nflat * sizeof(PwetWidePair));
+			memcpy(PWET_BASELINE_TRANCHES(b), scan.tranches,
+				   (Size) scan.ntranches * sizeof(PwetTrancheTotal));
+		}
+
+		LWLockAcquire(pwet_lock, LW_EXCLUSIVE);
+		if (ctl->reset_generation == scan.generation)
+		{
+			old_ptr = ctl->baseline;
+			ctl->baseline = new_ptr;
+			ctl->reset_scan_start = scan.scan_start;
+			ctl->reset_scan_end = scan.scan_end;
+			ctl->reset_generation++;
+			published = true;
+		}
+		LWLockRelease(pwet_lock);
+
+		/* no reader holds a baseline pointer outside the lock */
+		if (!published)
+			old_ptr = new_ptr;
+		if (DsaPointerIsValid(old_ptr))
+			dsa_free(pwet_stats_dsa, old_ptr);
+		if (published)
+			break;
+		CHECK_FOR_INTERRUPTS();
+	}
+
+	PG_RETURN_VOID();
+}
+
+/* jsonb construction for pg_wait_event_snapshot() */
+static pg_always_inline void
+pwet_json_key(JsonbInState *state, const char *key)
+{
+	JsonbValue	k;
+
+	k.type = jbvString;
+	k.val.string.val = (char *) key;
+	k.val.string.len = strlen(key);
+	pushJsonbValue(state, WJB_KEY, &k);
+}
+
+static pg_always_inline void
+pwet_json_int(JsonbInState *state, const char *key, int64 v)
+{
+	JsonbValue	val;
+
+	if (key != NULL)
+		pwet_json_key(state, key);
+	val.type = jbvNumeric;
+	val.val.numeric = int64_to_numeric(v);
+	pushJsonbValue(state, key != NULL ? WJB_VALUE : WJB_ELEM, &val);
+}
+
+static pg_always_inline void
+pwet_json_str(JsonbInState *state, const char *key, const char *v)
+{
+	JsonbValue	val;
+
+	pwet_json_key(state, key);
+	val.type = jbvString;
+	val.val.string.val = (char *) v;
+	val.val.string.len = strlen(v);
+	pushJsonbValue(state, WJB_VALUE, &val);
+}
+
+static pg_always_inline void
+pwet_json_pair(JsonbInState *state, const char *key, const PwetTotal *t)
+{
+	pwet_json_key(state, key);
+	pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
+	pwet_json_int(state, "calls", (int64) t->calls);
+	pwet_json_int(state, "total_ns", (int64) t->total_ns);
+	pushJsonbValue(state, WJB_END_OBJECT, NULL);
+}
+
+static pg_always_inline void
+pwet_json_event(JsonbInState *state, uint32 info, const char *type,
+				const char *name, const PwetTotal *t)
+{
+	pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
+	pwet_json_int(state, "event_key", (int64) info);
+	pwet_json_str(state, "type", type);
+	pwet_json_str(state, "name", name);
+	pwet_json_int(state, "calls", (int64) t->calls);
+	pwet_json_int(state, "total_ns", (int64) t->total_ns);
+	pushJsonbValue(state, WJB_END_OBJECT, NULL);
+}
+
+PG_FUNCTION_INFO_V1(pg_wait_event_snapshot);
+
+/*
+ * pg_wait_event_snapshot() returns jsonb
+ *
+ * The totals since the last reset as one document with exact integers:
+ * schema_version; incarnation; reset_generation; scan_start and scan_end,
+ * wall-clock microseconds since 2000-01-01 00:00:00 UTC before and after
+ * the scan (informational); scan_start_mono_ns and scan_end_mono_ns, the
+ * monotonic clock around the scan, which orders snapshots and measures the
+ * time between them; ledgers; the transaction counters; the reserved pairs
+ * lwlock_overflow, flat_overflow and dropped; and the events
+ * [{event_key, type, name, calls, total_ns}] in key order.  Valid with no
+ * event.  Raises an error where the totals view does, and if a transaction
+ * counter does not fit a bigint.
+ */
+Datum
+pg_wait_event_snapshot(PG_FUNCTION_ARGS)
+{
+	PwetTotalsCtl *ctl;
+	PwetTotalsScan scan;
+	PwetNames	names = {NULL, -1};
+	JsonbInState state;
+	PwetTotal  *t;
+	uint32		info;
+
+	ctl = pwet_totals_ctl();
+	pwet_totals_scan(&scan, true, ctl, true);
+	pwet_totals_check(&scan);
+	pwet_totals_check_refused(&scan);
+	if (!scan.xact_ok[0] || !scan.xact_ok[1] || !scan.xact_ok[2])
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("wait event transaction counts exceed the bigint range")));
+
+	memset(&state, 0, sizeof(state));
+	pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	pwet_json_int(&state, "schema_version", 1);
+	pwet_json_str(&state, "incarnation",
+				  psprintf("%016" PRIx64, ctl->incarnation));
+	pwet_json_int(&state, "reset_generation", (int64) scan.generation);
+	pwet_json_int(&state, "scan_start", (int64) scan.scan_start);
+	pwet_json_int(&state, "scan_end", (int64) scan.scan_end);
+	pwet_json_int(&state, "scan_start_mono_ns", scan.mono_start);
+	pwet_json_int(&state, "scan_end_mono_ns", scan.mono_end);
+	pwet_json_int(&state, "ledgers", scan.ledgers);
+	pwet_json_int(&state, "xact_commit", (int64) scan.xact[PWET_XACT_COMMIT]);
+	pwet_json_int(&state, "xact_abort", (int64) scan.xact[PWET_XACT_ABORT]);
+	pwet_json_int(&state, "xact_prepare",
+				  (int64) scan.xact[PWET_XACT_PREPARE]);
+	pwet_json_pair(&state, "lwlock_overflow", &scan.lwlock_overflow);
+	pwet_json_pair(&state, "flat_overflow", &scan.flat_overflow);
+	pwet_json_pair(&state, "dropped", &scan.dropped);
+
+	pwet_json_key(&state, "events");
+	pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
+	for (int c = 0; c < (int) PWET_NUM_DENSE_CLASSES; c++)
+	{
+		uint32		class_id = pwet_dense_classes[c].class_id;
+		int			base = pwet_class_base[class_id >> 24];
+
+		for (int j = 0; j < pwet_class_n[class_id >> 24]; j++)
+		{
+			t = &scan.flat_result[base + j];
+			info = class_id | (uint32) j;
+			if (t->calls == 0)
+				continue;
+			pwet_json_event(&state, info, pgstat_get_wait_event_type(info),
+							pwet_event_name(info, &names), t);
+		}
+	}
+	for (int i = 0; i < scan.ntranche_result; i++)
+	{
+		info = PG_WAIT_LWLOCK | scan.tranche_result[i].tranche_id;
+		pwet_json_event(&state, info, "LWLock", pwet_event_name(info, &names),
+						&scan.tranche_result[i].total);
+	}
+	pushJsonbValue(&state, WJB_END_ARRAY, NULL);
+
+	pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+	PG_RETURN_POINTER(JsonbValueToJsonb(state.result));
 }
 
 /* ----------------------------------------------------------------------
@@ -6183,4 +6799,71 @@ pwet_test_ledger_odd_read(PG_FUNCTION_ARGS)
 	return result;
 }
 
+
+PG_FUNCTION_INFO_V1(pwet_test_totals_arm);
+PG_FUNCTION_INFO_V1(pwet_test_totals_waiting);
+PG_FUNCTION_INFO_V1(pwet_test_totals_release);
+PG_FUNCTION_INFO_V1(pwet_test_totals_retries);
+
+/*
+ * pwet_test_totals_arm(): the next totals reader (or reset) suspends after
+ * reading the ledgers, before it checks the reset generation, until
+ * pwet_test_totals_release(); pwet_test_totals_waiting() tells whether one
+ * is suspended.
+ */
+Datum
+pwet_test_totals_arm(PG_FUNCTION_ARGS)
+{
+	PwetTotalsCtl *ctl = pwet_totals_ctl();
+
+	pg_atomic_write_u32(&ctl->test_release, 0);
+	pg_atomic_write_u32(&ctl->test_waiting, 0);
+	pg_atomic_write_u32(&ctl->test_arm, 1);
+	PG_RETURN_VOID();
+}
+
+Datum
+pwet_test_totals_waiting(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(pg_atomic_read_u32(&pwet_totals_ctl()->test_waiting) != 0);
+}
+
+Datum
+pwet_test_totals_release(PG_FUNCTION_ARGS)
+{
+	pg_atomic_write_u32(&pwet_totals_ctl()->test_release, 1);
+	PG_RETURN_VOID();
+}
+
+/* pwet_test_totals_retries(): reads started over because a reset published */
+Datum
+pwet_test_totals_retries(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT64((int64) pg_atomic_read_u32(&pwet_totals_ctl()->test_retries));
+}
+
 #endif							/* USE_ASSERT_CHECKING */
+
+/*
+ * Initialize the shared state of the totals (pwet_totals_ctl()), in the
+ * process that creates the segment: a new random incarnation, no reset.
+ * Defined last in the file, after the code of the capture and drain paths.
+ */
+static void
+pwet_totals_ctl_init(void *ptr, void *arg)
+{
+	PwetTotalsCtl *ctl = (PwetTotalsCtl *) ptr;
+
+	memset(ctl, 0, sizeof(PwetTotalsCtl));
+	ctl->baseline = InvalidDsaPointer;
+	if (!pg_strong_random(&ctl->incarnation, sizeof(ctl->incarnation)))
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("could not generate a random incarnation for wait event totals")));
+#ifdef USE_ASSERT_CHECKING
+	pg_atomic_init_u32(&ctl->test_arm, 0);
+	pg_atomic_init_u32(&ctl->test_waiting, 0);
+	pg_atomic_init_u32(&ctl->test_release, 0);
+	pg_atomic_init_u32(&ctl->test_retries, 0);
+#endif
+}

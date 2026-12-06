@@ -5,7 +5,7 @@
 #
 # On every build:
 #  - with no ledger the views show only the three reserved rows and no
-#    ledger, and a reader creates nothing;
+#    ledger, and a reader creates no stats DSA area;
 #  - a session sees its own waits in the totals at once, another session's
 #    once that session has delivered them;
 #  - a ledger outlives its capture and its process: the totals keep what a
@@ -33,11 +33,11 @@
 #  - sums over several ledgers beyond bigint: the totals raise an error that
 #    names the key, the info view shows NULL for such a sum;
 #  - a counter that would exceed bigint makes the ledger invalid: the totals
-#    raise an error, the info view still shows it, and a statistics reset
-#    does not repair it.
+#    and a snapshot raise an error, the info view still shows it, a
+#    statistics reset does not repair it, and a reset of the totals refuses
+#    to run.
 # No production code path is blocked or instrumented; timing is never
-# asserted.  Snapshot and reset of the totals with an invalid ledger come
-# with those functions.
+# asserted.
 
 use strict;
 use warnings FATAL => 'all';
@@ -111,12 +111,16 @@ is( $node->safe_psql(
 	'no ledger yet: only the three reserved rows');
 is(info("ledgers || ' ' || invalid_ledgers || ' ' || capturing_backends"),
 	'0 0 0', 'no ledger, nothing invalid, nobody captures');
+# A reader creates the small segment of the totals' shared state (the
+# incarnation), but not the stats DSA area that ledgers live in.
 is( $node->safe_psql(
 		'postgres',
-		q(SELECT count(*) FROM pg_dsm_registry_allocations
+		q(SELECT string_agg(name || ':' || (size < 8192), ',' ORDER BY name)
+		  FROM pg_dsm_registry_allocations
 		  WHERE name LIKE 'pg_wait_event_tracing%')),
-	'0',
-	'reading both views without a ledger creates no DSM allocation');
+	'pg_wait_event_tracing_totals:true',
+	'reading both views without a ledger creates no stats DSA area, only the small totals segment'
+);
 
 my $s = $node->background_psql('postgres');
 $s->query_safe('SET pg_wait_event_tracing.capture = stats');
@@ -237,7 +241,7 @@ my $upn = $tpn;
 # ---------------------------------------------------------------------
 SKIP:
 {
-	skip 'test entry points exist only in assert-enabled builds', 26
+	skip 'test entry points exist only in assert-enabled builds', 29
 	  unless $assert;
 
 	my ($ret, $out, $err) =
@@ -377,6 +381,16 @@ SKIP:
 		'a statistics reset does not repair an invalid ledger');
 	($ret) = $node->psql('postgres', 'SELECT * FROM pg_stat_wait_event_totals');
 	isnt($ret, 0, 'the totals still raise an error after the resets');
+	($ret, $out, $err) =
+	  $node->psql('postgres', 'SELECT pg_wait_event_snapshot()');
+	like($err, qr/1 lifetime ledger\(s\) exceeded the bigint range/,
+		'a snapshot raises the same error');
+	my $gen = info('reset_generation');
+	($ret, $out, $err) =
+	  $node->psql('postgres', 'SELECT pg_stat_reset_wait_event_totals()');
+	like($err, qr/1 lifetime ledger\(s\) exceeded the bigint range/,
+		'a reset of the totals refuses to run');
+	is(info('reset_generation'), $gen, '...and publishes nothing');
 }
 
 $u->quit;
