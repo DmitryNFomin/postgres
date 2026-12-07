@@ -16,11 +16,11 @@
 #  - nothing errors, every session finishes (no reader spins forever);
 #  - no row is attributed to a backend other than the one that produced it
 #    (the tranche name carries the producer's pid);
-#  - one producer (never reset by anyone else) checks its OWN rows exactly:
-#    with a full table, after each of its own resets, exactly 16 of its
-#    tranches are admitted, each with the exact count, and the 4 refused
-#    ones appear in lwlock_overflow_count -- admitted tranches keep being
-#    counted.
+#  - one producer (never reset by anyone else) checks its OWN rows exactly,
+#    in every iteration: with a full table, after each of its own resets,
+#    exactly 16 of its tranches are admitted, each with the exact count,
+#    and the 4 refused ones appear in lwlock_overflow_count -- admitted
+#    tranches keep being counted.
 #
 # What is deliberately not asserted: relations among the counter fields of
 # a row (count, total, max, histogram) -- they are approximate by design
@@ -86,7 +86,23 @@ END \$\$;
 
 # The exact-checking producer: nobody else resets it.  After each of its
 # own resets it waits 3 rounds over all tranches (the table has room for 16
-# of the 20) and then reads its own rows, which are exact for the owner.
+# of the 20) and then reads its own counters, which are exact for the owner.
+#
+# A real LWLock wait of this backend is accounted like a synthetic one: a
+# slot while the table has room, lwlock_overflow_count once it is full.
+# Such waits happen here: a read takes pwet_lock in shared mode once per
+# backend it reads, while the resetter, and any process that attaches or
+# releases its payload, takes it exclusively; the wait is accounted at this
+# backend's next drain.  So the reset, the waits and the overflow read are
+# one statement, each an argument of the next (CASE fixes the order of
+# evaluation).  The reset drains before it clears the table and nothing
+# between it and the waits takes an LWLock, so the 16 slots go to exact_
+# tranches.  Between the waits and the overflow read's own drain only the
+# executor's function call runs, which takes no LWLock while the function's
+# catalog entry is cached.  That read names this backend's pid, so whatever
+# it waits for after its drain (the pid lookup, pwet_lock for its one copy)
+# is not in the copy.  The rows read comes last: the table is full by then,
+# so a wait from there on only adds to an overflow count already read.
 my $checker_sql = qq!
 DO \$\$
 DECLARE
@@ -96,31 +112,26 @@ DECLARE
   nbad int;
   ovf bigint;
   iter int := 0;
-  fails int := 0;
 BEGIN
   ids := pwet_test_new_tranches('exact_' || pg_backend_pid() || '_',
                                 $ntranches);
   WHILE clock_timestamp() < t0 + interval '$duration seconds' LOOP
-    PERFORM pg_stat_reset_wait_event_timing(pg_backend_pid());
-    PERFORM pwet_test_waits(ids, 3, iter % $ntranches);
+    SELECT o.lwlock_overflow_count INTO ovf
+      FROM pg_stat_get_wait_event_timing_overflow(
+             CASE WHEN pwet_test_waits(
+                         ids, 3,
+                         CASE WHEN pg_stat_reset_wait_event_timing(
+                                     pg_backend_pid()) IS NOT NULL
+                              THEN iter % $ntranches END) IS NOT NULL
+                  THEN pg_backend_pid() END) o
+      WHERE o.pid = pg_backend_pid();
     SELECT count(*), count(*) FILTER (WHERE calls <> 3)
       INTO nrows, nbad
       FROM pg_stat_wait_event_timing
       WHERE pid = pg_backend_pid() AND wait_event LIKE 'exact_%';
-    SELECT lwlock_overflow_count INTO ovf
-      FROM pg_stat_wait_event_timing_overflow
-      WHERE pid = pg_backend_pid();
-    -- A real LWLock wait of this backend between the reset and the read
-    -- would legitimately take a slot; a genuine bug repeats every time, so
-    -- only consecutive failures count.
-    IF nrows <> 16 OR nbad <> 0 OR ovf <> 12 THEN
-      fails := fails + 1;
-      IF fails >= 3 THEN
-        RAISE EXCEPTION 'exact check failed: rows=% badcount=% overflow=%',
-          nrows, nbad, ovf;
-      END IF;
-    ELSE
-      fails := 0;
+    IF nrows <> 16 OR nbad <> 0 OR ovf IS DISTINCT FROM 12 THEN
+      RAISE EXCEPTION 'exact check failed: rows=% badcount=% overflow=%',
+        nrows, nbad, ovf;
     END IF;
     iter := iter + 1;
   END LOOP;
