@@ -194,6 +194,19 @@
 #include "utils/tuplestore.h"
 #include "utils/wait_classes.h"
 #include "utils/wait_event.h"
+
+/*
+ * These checks sit before the include of utils/wait_event_timing.h: that
+ * header exists only with the core patch, so on any other server the
+ * include would stop the build before a check placed after it is reached.
+ */
+#if PG_VERSION_NUM < 200000
+#error "pg_wait_event_tracing needs the wait-event drain API (CF 6984 v18)"
+#endif
+#ifndef WAIT_EVENT_MAX_CONSUMERS
+#error "pg_wait_event_tracing needs the wait-event drain API (CF 6984 v18)"
+#endif
+
 #include "utils/wait_event_timing.h"
 
 PG_MODULE_MAGIC_EXT(
