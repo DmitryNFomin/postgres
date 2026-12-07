@@ -18,7 +18,6 @@ contrib_targets += pg_wait_event_tracing
 
 install_data(
   'pg_wait_event_tracing--1.0.sql',
-  'pg_wait_event_tracing--1.0--1.1.sql',
   'pg_wait_event_tracing.control',
   kwargs: contrib_data_args,
 )

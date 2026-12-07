@@ -1,5 +1,5 @@
 # pg_wait_event_tracing extension
 comment = 'statistics and trace collection for wait events, on the wait-event drain API'
-default_version = '1.1'
+default_version = '1.0'
 module_pathname = '$libdir/pg_wait_event_tracing'
 relocatable = false

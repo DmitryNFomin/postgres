@@ -1,8 +1,8 @@
 --
 -- PG_WAIT_EVENT_TRACING_TOTALS
 --
--- Extension version 1.1: the instance-wide totals views, the reset, the
--- snapshot and the interval report.  Installation and upgrade, the shape of
+-- The instance-wide totals views, the reset, the
+-- snapshot and the interval report.  Installation, the shape of
 -- the views, the reserved keys, the privileges, and the diff of crafted
 -- snapshots (validation, arithmetic, overflow).  Counting itself is
 -- exercised by the TAP tests (017, 020, 021, 022, 028), where a dedicated
@@ -10,24 +10,15 @@
 -- whatever other tests did to this server are asserted.
 --
 
--- Version handling: 1.0 has no totals objects, the update adds them, and a
--- fresh install of the default version has the same objects.
+-- Version handling: there is one version, 1.0, and it has the totals
+-- objects; there is no update path.
 DROP EXTENSION IF EXISTS pg_wait_event_tracing;
-CREATE EXTENSION pg_wait_event_tracing VERSION '1.0';
-SELECT extversion FROM pg_extension WHERE extname = 'pg_wait_event_tracing';
-SELECT count(*) AS totals_objects_in_1_0
-FROM pg_proc WHERE proname LIKE 'pg_stat_get_wait_event_totals%';
-
-ALTER EXTENSION pg_wait_event_tracing UPDATE TO '1.1';
-SELECT extversion FROM pg_extension WHERE extname = 'pg_wait_event_tracing';
-SELECT count(*) AS totals_objects_after_update
-FROM pg_proc WHERE proname LIKE 'pg_stat_get_wait_event_totals%';
-
-DROP EXTENSION pg_wait_event_tracing;
 CREATE EXTENSION pg_wait_event_tracing;
 SELECT extversion FROM pg_extension WHERE extname = 'pg_wait_event_tracing';
-SELECT count(*) AS totals_objects_fresh
+SELECT count(*) AS totals_objects
 FROM pg_proc WHERE proname LIKE 'pg_stat_get_wait_event_totals%';
+SELECT count(*) AS update_paths
+FROM pg_extension_update_paths('pg_wait_event_tracing');
 
 -- Keep this session's statements in this session (CI may force parallel
 -- query), so that its own waits are counted when it reads.
