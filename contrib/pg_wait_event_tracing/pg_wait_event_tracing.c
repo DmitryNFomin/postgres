@@ -231,14 +231,14 @@ PGDLLEXPORT void _PG_init(void);
 
 /*
  * Custom cumulative statistics kind used only for its init_backend_cb.  It
- * has no entries, no shared memory and no snapshot.  Development uses the
- * experimental kind id; a free id has to be reserved on
- * https://wiki.postgresql.org/wiki/CustomCumulativeStats before this module
- * is posted, and this define is the one place to change.  A duplicate id or
- * name makes pgstat_register_kind() fail startup with core's own error;
- * registration is never skipped silently.
+ * has no entries, no shared memory and no snapshot.  The id is the one
+ * reserved for pg_wait_event_tracing on
+ * https://wiki.postgresql.org/wiki/CustomCumulativeStats, and this define is
+ * the one place that names it.  A duplicate id or name makes
+ * pgstat_register_kind() fail startup with core's own error; registration is
+ * never skipped silently.
  */
-#define PWET_PGSTAT_KIND PGSTAT_KIND_EXPERIMENTAL
+#define PWET_PGSTAT_KIND 31
 
 #define PWET_CONTROL_NAME "pg_wait_event_tracing"
 #define PWET_CONTROL_STRUCT_NAME "pg_wait_event_tracing control"
