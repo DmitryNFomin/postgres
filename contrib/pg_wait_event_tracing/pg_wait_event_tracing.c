@@ -211,7 +211,7 @@
 
 PG_MODULE_MAGIC_EXT(
 					.name = "pg_wait_event_tracing",
-					.version = PG_VERSION
+					.version = "1.0"
 );
 
 PG_FUNCTION_INFO_V1(pg_stat_get_wait_event_timing);
