@@ -133,11 +133,16 @@ SKIP:
 		'0',
 		"B has no overflow rows before enabling capture");
 
-	# Now B enables capture.  The second statement is preceded by a
-	# ClientRead wait, which B's own reader call below delivers to the
-	# consumer; that is also what attaches B's payload.
+	# Now B enables capture.  B is waited for in ClientRead before its
+	# reader call, so that a wait is recorded at all (a statement already
+	# buffered is read without one); the reader delivers it to the
+	# consumer, and that is also what attaches B's payload.
 	$B->query_safe("SET pg_wait_event_tracing.capture = stats;");
 	$B->query_safe("SELECT 1;");
+	$node->poll_query_until('postgres',
+		"SELECT wait_event = 'ClientRead' AND state = 'idle' "
+		  . "FROM pg_stat_activity WHERE pid = $b_pid;")
+	  or die "B did not wait for input";
 	$B->query_safe($SYNC);
 
 	$node->poll_query_until('postgres',

@@ -58,6 +58,11 @@ $node->start;
 
 $node->safe_psql('postgres', 'CREATE EXTENSION pg_wait_event_tracing;');
 $node->safe_psql('postgres', 'CREATE EXTENSION injection_points;');
+$node->safe_psql(
+	'postgres', q(
+CREATE FUNCTION pwet_test_set_interval(int8) RETURNS void
+  AS 'pg_wait_event_tracing', 'pwet_test_set_interval' LANGUAGE C;
+));
 
 my $point = 'pg-wait-event-tracing-trace-after-write-pos';
 
@@ -67,6 +72,9 @@ my $point = 'pg-wait-event-tracing-trace-after-write-pos';
 # current window by the time the statement finishes.
 my $writer = $node->background_psql('postgres');
 $writer->query_safe("SET pg_wait_event_tracing.capture = trace;");
+# drain interval 0: every wait end requests a drain, so the ClientRead wait
+# that the wedging SELECT 1 below ends is certain to write to the ring
+$writer->query_safe('SELECT pwet_test_set_interval(0);');
 $writer->query_safe(
 	'SELECT count(pg_sleep(0.001)) FROM generate_series(1, 400);');
 
@@ -90,6 +98,17 @@ is($count_full, $ring_records, 'wrapped ring reads full before the wedge');
 # stamping the record's seq.
 $node->safe_psql('postgres',
 	"SELECT injection_points_attach('$point', 'wait');");
+# the arrival of the statement must end a real ClientRead wait: one already
+# buffered is read without a wait, and nothing would be written to the ring
+# (a wakeup that drains while the writer is idle may wedge it already)
+$node->poll_query_until(
+	'postgres', qq(
+	SELECT (a.wait_event = 'ClientRead' AND a.state = 'idle')
+	    OR a.wait_event = '$point'
+	FROM pg_stat_activity a JOIN pg_wait_event_tracing_processes p
+	  ON p.pid = a.pid
+	WHERE p.procnumber = $writer_proc;
+)) or die "writer did not wait for input";
 $writer->query_until(
 	qr/wedge_sent/, q(
 \echo wedge_sent

@@ -470,6 +470,10 @@ sub idle_mark
 	my ($pn) = @_;
 
 	probe($pn) if $SESS{$pn}{pwet_dirty};
+	# the case's first statement must end a ClientRead wait, so that the Idle
+	# markers_after() strips with the probe's tail is written; a statement
+	# already buffered is read without a wait
+	wait_idle($pn);
 	return ring_mark($pn);
 }
 
@@ -1292,6 +1296,8 @@ sub proto_probe
 		'postgres', qq(
 		SELECT max(seq) FROM pg_get_wait_event_trace($pn)
 		WHERE wait_event = 'QueryStart';));
+	# as in idle_mark(): the next request must end a ClientRead wait
+	wait_idle($pn);
 	return ring_mark($pn);
 }
 

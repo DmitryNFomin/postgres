@@ -231,6 +231,9 @@ SKIP:
 	my $start = ring($pn) // '';
 
 	$s->query_safe("SELECT test_wait_totals_emit($N)");
+	# the Idle between the statements is written only if the INSERT ends a
+	# ClientRead wait; one already buffered is read without a wait
+	wait_idle($pid);
 	$s->query_safe('INSERT INTO pwet_idle_t VALUES (3)');
 	wait_idle($pid);
 	my $r = substr(ring($pn) // '', length($start));
