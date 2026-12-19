@@ -534,6 +534,8 @@ Constraint
 ConstraintCategory
 ConstraintInfo
 ConstraintsSetStmt
+ConsumerMode
+ConsumerState
 ControlData
 ControlFileData
 ConvInfo
